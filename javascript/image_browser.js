@@ -4,8 +4,31 @@ let image_browser_started = false
 let image_browser_console_log = ""
 let image_browser_debug = false
 let image_browser_img_show_in_progress = false
+let image_browser_raf_pending = false
+const image_browser_tooltip_cache = {}
 
 function image_browser_delay(ms){return new Promise(resolve => setTimeout(resolve, ms))}
+
+function image_browser_grid_items(root) {
+    if (!root) return []
+    let items = root.querySelectorAll(".grid-wrap .thumbnail-item")
+    if (!items || items.length === 0) {
+        items = root.querySelectorAll(".thumbnail-item.thumbnail-lg")
+    }
+    if (!items || items.length === 0) {
+        items = root.querySelectorAll(".thumbnail-item:not(.thumbnail-small)")
+    }
+    return items
+}
+
+function image_browser_preview_close_btn(root) {
+    if (!root) return null
+    return (
+        root.querySelector(".preview .icon-buttons > .icon-button:last-child button:last-of-type") ||
+        root.querySelector(".preview .icon-buttons .icon-button:last-child button") ||
+        root.querySelector("button[aria-label='Clear'], button[aria-label='Close']")
+    )
+}
 
 onUiLoaded(image_browser_start_it_up)
 
@@ -17,7 +40,7 @@ async function image_browser_wait_for_webui() {
         // Forge workaround
         sd_model = gradioApp().getElementsByClassName("model_selection")[0]
     }
-    if (!sd_model.querySelector(".eta-bar")) {
+    if (!sd_model || !sd_model.querySelector(".eta-bar")) {
         image_browser_webui_ready = true
         image_browser_start()
     } else {
@@ -121,7 +144,7 @@ const image_browser_click_image = async function() {
     if (image_browser_debug) console.log("image_browser_click_image:end")
 }
 
-async function image_browser_get_current_img(tab_base_tag, img_index, page_index, filenames, turn_page_switch, image_gallery) {
+async function image_browser_get_current_img(tab_base_tag, img_index, page_index, filenames, turn_page_switch, image_page_list, favorites_btn, to_dir_btn) {
     if (image_browser_debug) console.log("image_browser_get_current_img:start")
     await image_browser_lock("image_browser_get_current_img")
     img_index = gradioApp().getElementById(tab_base_tag + '_image_browser_set_index').getAttribute("img_index")
@@ -131,28 +154,33 @@ async function image_browser_get_current_img(tab_base_tag, img_index, page_index
         tab_base_tag,
         img_index,
         page_index,
-		filenames,
+        filenames,
         turn_page_switch,
-        image_gallery
+        image_page_list,
+        favorites_btn,
+        to_dir_btn
     ]
 }
 
 async function image_browser_refresh_current_page_preview() { 
     if (image_browser_debug) console.log("image_browser_refresh_current_page_preview:start")
-    await image_browser_delay(200)
-    const preview_div = gradioApp().querySelector('.preview')
+    await image_browser_delay(20)
+    const tab_base_tag = image_browser_current_tab()
+    const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
+    if (!gallery) return
+    const preview_div = gallery.querySelector('.preview')
     if (preview_div === null) {
         if (image_browser_debug) console.log("image_browser_refresh_current_page_preview:end")
         return
     }
-    const tab_base_tag = image_browser_current_tab()
-    const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
     const set_btn = gallery.querySelector(".image_browser_set_index")
     const curr_idx = parseInt(set_btn.getAttribute("img_index"))
-    // no loading animation, so click immediately
-    const gallery_items = gallery.querySelectorAll(".thumbnail-item")
+    const preview_thumbs = preview_div.querySelectorAll(".thumbnail-item.thumbnail-small")
+    const gallery_items = preview_thumbs.length > 0 ? preview_thumbs : image_browser_grid_items(gallery)
     const curr_image = gallery_items[curr_idx]
-    curr_image.click()
+    if (curr_image) {
+        curr_image.click()
+    }
     if (image_browser_debug) console.log("image_browser_refresh_current_page_preview:end")
 }
 
@@ -162,10 +190,10 @@ async function image_browser_turnpage(tab_base_tag) {
         await image_browser_delay(200)
     }
     const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
-    let clear
     try {
-        clear = gallery.querySelector("button[aria-label='Clear']")
+        const clear = image_browser_preview_close_btn(gallery)
         if (clear) {
+            clear.dataset.ibIgnoreRenew = "1"
             clear.click()
         }
     } catch (e) {
@@ -174,11 +202,14 @@ async function image_browser_turnpage(tab_base_tag) {
 
     // Scroll to top of grid
     try {
-        const gridWrapElement = document.getElementById(tab_base_tag + "_image_browser_gallery").querySelector("div.grid-wrap")
-        gridWrapElement.scrollTop = 0
-        gridWrapElement.scrollLeft= 0
+        const gridWrapElement = gradioApp().getElementById(tab_base_tag + "_image_browser_gallery").querySelector("div.grid-wrap")
+        if (gridWrapElement) {
+            gridWrapElement.scrollTop = 0
+            gridWrapElement.scrollLeft = 0
+        }
     } catch (e) { }
 
+    image_browser_schedule_dom_sync()
     if (image_browser_debug) console.log("image_browser_turnpage:end")
 }
 
@@ -193,13 +224,16 @@ async function image_browser_select_image(tab_base_tag, img_index, select_image)
         del_img_btn.style.opacity = "0.65"        
 
         const gallery = gradioApp().getElementById(tab_base_tag + "_image_browser_gallery")
-        const gallery_items = gallery.querySelectorAll(".thumbnail-item")
+        const gallery_items = image_browser_grid_items(gallery)
         if (img_index >= gallery_items.length || gallery_items.length == 0) {
             const refreshBtn = gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page")
             refreshBtn.dispatchEvent(new Event("click"))
         } else {
-            const curr_image = gallery_items[img_index]
-            curr_image.click()
+            const preview_thumbs = gallery.querySelectorAll(".preview .thumbnail-item.thumbnail-small")
+            const curr_image = preview_thumbs[img_index] || gallery_items[img_index]
+            if (curr_image) {
+                curr_image.click()
+            }
         }
         await image_browser_unlock()
     }
@@ -255,7 +289,8 @@ async function image_browser_gototab(tabname) {
 
 async function image_browser_get_image_for_ext(tab_base_tag, image_index) {
     if (image_browser_debug) console.log("image_browser_get_image_for_ext:start")
-    const image_browser_image = gradioApp().querySelectorAll(`#${tab_base_tag}_image_browser_gallery .thumbnail-item`)[image_index]
+    const gallery = gradioApp().getElementById(tab_base_tag + "_image_browser_gallery")
+    const image_browser_image = image_browser_grid_items(gallery)[image_index]
 
 	const canvas = document.createElement("canvas")
 	const image = document.createElement("img")
@@ -310,21 +345,27 @@ async function image_browser_controlnet_send(toTabNum, tab_base_tag, image_index
     const current_tabid = image_browser_webui_current_tab()
     const current_tab = current_tabid.replace("tab_", "")
     const tab_controlnet = gradioApp().getElementById(current_tab + "_controlnet")
-    let accordion = tab_controlnet.querySelector("#controlnet > .label-wrap > .icon")
-    if (accordion.style.transform.includes("rotate(90deg)")) {
-        accordion.click()
-        // Wait for click-action to complete
-        const startTime = Date.now()
-        // 60 seconds in milliseconds
-        const timeout = 60000
-    
-        await image_browser_delay(100)
-        while (accordion.style.transform.includes("rotate(90deg)")) {
-            accordion = tab_controlnet.querySelector("#controlnet > .label-wrap > .icon")
-            if (Date.now() - startTime > timeout) {
-                throw new Error("image_browser_controlnet_send/accordion: 60 seconds have passed")
+    if (tab_controlnet) {
+        let labelWrap = tab_controlnet.querySelector("#controlnet > .label-wrap") || tab_controlnet.querySelector(".label-wrap")
+        let accordion = tab_controlnet.querySelector("#controlnet > .label-wrap > .icon") || (labelWrap && labelWrap.querySelector(".icon"))
+        const isAccordionClosed = () => {
+            if (labelWrap && labelWrap.classList.contains("open")) return false
+            if (accordion && accordion.style && accordion.style.transform && accordion.style.transform.includes("rotate(90deg)")) return true
+            return Boolean(labelWrap && !labelWrap.classList.contains("open"))
+        }
+        if (labelWrap && isAccordionClosed()) {
+            labelWrap.click()
+            const startTime = Date.now()
+            const timeout = 60000
+            await image_browser_delay(100)
+            while (isAccordionClosed()) {
+                labelWrap = tab_controlnet.querySelector("#controlnet > .label-wrap") || tab_controlnet.querySelector(".label-wrap")
+                accordion = tab_controlnet.querySelector("#controlnet > .label-wrap > .icon") || (labelWrap && labelWrap.querySelector(".icon"))
+                if (Date.now() - startTime > timeout) {
+                    throw new Error("image_browser_controlnet_send/accordion: 60 seconds have passed")
+                }
+                await image_browser_delay(200)
             }
-            await image_browser_delay(200)
         }
     }    
 
@@ -400,10 +441,13 @@ function image_browser_controlnet_send_img2img(tab_base_tag, image_index, contro
 }
 
 function image_browser_class_add(tab_base_tag) {
-    gradioApp().getElementById(tab_base_tag + '_image_browser').classList.add("image_browser_container")
+    const browser_el = gradioApp().getElementById(tab_base_tag + '_image_browser')
+    if (!browser_el || browser_el.dataset.ibClassesAdded) return
+    browser_el.classList.add("image_browser_container")
     gradioApp().getElementById(tab_base_tag + '_image_browser_set_index').classList.add("image_browser_set_index")
     gradioApp().getElementById(tab_base_tag + '_image_browser_del_img_btn').classList.add("image_browser_del_img_btn")
     gradioApp().getElementById(tab_base_tag + '_image_browser_gallery').classList.add("image_browser_gallery")
+    browser_el.dataset.ibClassesAdded = "1"
 }
 
 function btnClickHandler(tab_base_tag, btn) {
@@ -413,6 +457,7 @@ function btnClickHandler(tab_base_tag, btn) {
         gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page").click()
         tabs_box.classList.add(tab_base_tag)
     }
+    image_browser_schedule_dom_sync()
     if (image_browser_debug) console.log("btnClickHandler:end")
 }
 
@@ -448,11 +493,31 @@ function image_browser_init() {
 
 async function image_browser_wait_for_gallery_btn(tab_base_tag){ 
     if (image_browser_debug) console.log("image_browser_wait_for_gallery_btn:start")
-    await image_browser_delay(100)
-    while (!gradioApp().getElementById(image_browser_current_tab() + "_image_browser_gallery").getElementsByClassName("thumbnail-item")) {
-        await image_browser_delay(200)
+    await image_browser_delay(50)
+    let tries = 0
+    while (tries < 25) {
+        const gal = gradioApp().getElementById(tab_base_tag + "_image_browser_gallery")
+        if (gal && gal.getElementsByClassName("thumbnail-item").length > 0) break
+        await image_browser_delay(100)
+        tries++
     }
     if (image_browser_debug) console.log("image_browser_wait_for_gallery_btn:end")
+}
+
+function image_browser_sync_selected_from_gallery() {
+    if (!image_browser_active()) return
+    const current_tab = image_browser_current_tab()
+    if (!current_tab) return
+    const gallery_el = gradioApp().getElementById(current_tab + "_image_browser_gallery")
+    if (!gallery_el) return
+    const selected_btn = (
+        gallery_el.querySelector(".preview .thumbnail-item.selected") ||
+        gallery_el.querySelector(".grid-wrap .thumbnail-item.selected") ||
+        gallery_el.querySelector(".thumbnail-item.selected")
+    )
+    if (selected_btn) {
+        image_browser_click_image.call(selected_btn)
+    }
 }
 
 function image_browser_hijack_console_log() {
@@ -478,65 +543,119 @@ function isNumeric(str) {
     return !isNaN(str) && !isNaN(parseFloat(str))
 }
 
-function image_browser_start() {
-    if (image_browser_debug) console.log("image_browser_start:start")
-    image_browser_init()
-    const mutationObserver = new MutationObserver(function(mutationsList) {
-        const tab_base_tags = gradioApp().getElementById("image_browser_tab_base_tags_list")
-        if (tab_base_tags) {
-            const image_browser_tab_base_tags_list = tab_base_tags.querySelector("textarea").value.split(",")
-            image_browser_tab_base_tags_list.forEach(function(tab_base_tag) {
-                image_browser_class_add(tab_base_tag)
-                const tab_gallery_items = gradioApp().querySelectorAll('#' + tab_base_tag + '_image_browser .thumbnail-item')
+function image_browser_get_tooltips(tab_base_tag) {
+    const info_el = gradioApp().getElementById(tab_base_tag + "_image_browser_img_info")
+    if (!info_el) return { info: {}, keys: [] }
+    const tb = info_el.querySelector('[data-testid="textbox"], textarea, input')
+    const raw = tb ? tb.value : "[]"
+    const cached = image_browser_tooltip_cache[tab_base_tag]
+    if (cached && cached.raw === raw) {
+        return cached
+    }
+    let parsed = {}
+    let keys = []
+    try {
+        const obj = JSON.parse(raw)
+        if (obj && !Array.isArray(obj) && typeof obj === "object") {
+            parsed = obj
+            keys = Object.keys(obj)
+        }
+    } catch (e) {}
+    const entry = { raw: raw, info: parsed, keys: keys }
+    image_browser_tooltip_cache[tab_base_tag] = entry
+    return entry
+}
 
-                const image_browser_img_info_json = gradioApp().getElementById(tab_base_tag + "_image_browser_img_info").querySelector('[data-testid="textbox"]').value
-                const image_browser_img_info = JSON.parse(image_browser_img_info_json)
-                const filenames = Object.keys(image_browser_img_info)
-
-                tab_gallery_items.forEach(function(gallery_item, i) {
-                    gallery_item.removeEventListener('click', image_browser_click_image, true)
-                    gallery_item.addEventListener('click', image_browser_click_image, true)
-
-                    const filename = filenames[i]
-                    try {
-                        let x = image_browser_img_info[filename].x
-                        let y = image_browser_img_info[filename].y
-                        if (isNumeric(x) && isNumeric(y)) {
-                            gallery_item.title = x + "x" + y
-                        }
-                    } catch (e) {}
-
-                    document.onkeyup = async function(e) {
-                        if (!image_browser_active()) {
-                            if (image_browser_debug) console.log("image_browser_start:end")
-                            return
-                        }
-                        const current_tab = image_browser_current_tab()
-                        image_browser_wait_for_gallery_btn(current_tab).then(() => {
-                            let gallery_btn
-                            gallery_btn = gradioApp().getElementById(current_tab + "_image_browser_gallery").querySelector(".thumbnail-item .selected")
-                            gallery_btn = gallery_btn && gallery_btn.length > 0 ? gallery_btn[0] : null
-                            if (gallery_btn) {
-                                image_browser_click_image.call(gallery_btn)
-                            }
-                        })
-                    }
-                })
-
-                const cls_btn = gradioApp().getElementById(tab_base_tag + '_image_browser_gallery').querySelector("svg")
-                if (cls_btn) {
-                    cls_btn.removeEventListener('click', () => image_browser_renew_page(tab_base_tag), false)
-                    cls_btn.addEventListener('click', () => image_browser_renew_page(tab_base_tag), false)
+function image_browser_bind_thumbnail_list(items, tooltip_entry) {
+    const filenames = tooltip_entry.keys
+    const info = tooltip_entry.info
+    items.forEach(function(gallery_item, i) {
+        if (!gallery_item.dataset.ibClickBound) {
+            gallery_item.addEventListener("click", image_browser_click_image, true)
+            gallery_item.dataset.ibClickBound = "1"
+        }
+        const filename = filenames[i]
+        if (filename && info[filename]) {
+            const x = info[filename].x
+            const y = info[filename].y
+            if (isNumeric(x) && isNumeric(y)) {
+                const title = x + "x" + y
+                if (gallery_item.title !== title) {
+                    gallery_item.title = title
                 }
-            })
-            const debug_level_option = gradioApp().getElementById("image_browser_debug_level_option").querySelector("textarea").value
-            if ((debug_level_option == 'javascript' || debug_level_option == 'capture') && !image_browser_debug) {
+            }
+        }
+    })
+}
+
+function image_browser_sync_tab_dom(tab_base_tag) {
+    if (!tab_base_tag) return
+    image_browser_class_add(tab_base_tag)
+    const gallery_el = gradioApp().getElementById(tab_base_tag + "_image_browser_gallery")
+    if (!gallery_el) return
+
+    const tooltip_entry = image_browser_get_tooltips(tab_base_tag)
+    const grid_items = image_browser_grid_items(gallery_el)
+    image_browser_bind_thumbnail_list(grid_items, tooltip_entry)
+
+    const preview_thumbs = gallery_el.querySelectorAll(".preview .thumbnail-item.thumbnail-small")
+    if (preview_thumbs.length > 0) {
+        image_browser_bind_thumbnail_list(preview_thumbs, tooltip_entry)
+    }
+
+    const preview_img_btn = gallery_el.querySelector(".preview .image-button")
+    if (preview_img_btn && !preview_img_btn.dataset.ibNavBound) {
+        preview_img_btn.addEventListener("click", function() {
+            requestAnimationFrame(image_browser_sync_selected_from_gallery)
+        })
+        preview_img_btn.dataset.ibNavBound = "1"
+    }
+
+    const cls_btn = image_browser_preview_close_btn(gallery_el)
+    if (cls_btn && !cls_btn.dataset.ibCloseBound) {
+        cls_btn.addEventListener("click", function() {
+            if (cls_btn.dataset.ibIgnoreRenew === "1") {
+                delete cls_btn.dataset.ibIgnoreRenew
+                return
+            }
+            image_browser_renew_page(tab_base_tag)
+        }, false)
+        cls_btn.dataset.ibCloseBound = "1"
+    }
+}
+
+function image_browser_schedule_dom_sync() {
+    if (image_browser_raf_pending) return
+    image_browser_raf_pending = true
+    requestAnimationFrame(function() {
+        image_browser_raf_pending = false
+        if (!image_browser_active()) return
+        const current_tab = image_browser_current_tab()
+        if (current_tab) {
+            image_browser_sync_tab_dom(current_tab)
+        }
+        const dbg_el = gradioApp().getElementById("image_browser_debug_level_option")
+        if (dbg_el && !image_browser_debug) {
+            const debug_level_option = dbg_el.querySelector("textarea, input")?.value
+            if (debug_level_option == "javascript" || debug_level_option == "capture") {
                 image_browser_hijack_console_log()
             }
         }
     })
-    mutationObserver.observe(gradioApp(), { childList:true, subtree:true })
+}
+
+function image_browser_start() {
+    if (image_browser_debug) console.log("image_browser_start:start")
+    image_browser_init()
+
+    const mutationObserver = new MutationObserver(function() {
+        if (!image_browser_active()) return
+        image_browser_schedule_dom_sync()
+    })
+    const observeTarget = gradioApp().getElementById("tab_image_browser") || gradioApp()
+    mutationObserver.observe(observeTarget, { childList: true, subtree: true })
     image_browser_started = true
+    image_browser_schedule_dom_sync()
     image_browser_activate_controls()
     if (image_browser_debug) console.log("image_browser_start:end")
 }
@@ -700,7 +819,7 @@ function image_browser_keydown() {
         }
 
         if (event.code == "KeyR" && modifiers_none) {
-            const refreshBtn = gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page")
+            const refreshBtn = gradioApp().getElementById(tab_base_tag + "_control_image_browser_refresh_index") || gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page")
             refreshBtn.dispatchEvent(new Event("click"))
         }
 
@@ -717,11 +836,12 @@ function image_browser_keydown() {
             image_browser_img_show_in_progress = true
             const tab_base_tag = image_browser_current_tab()
             const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
-            const gallery_items = gallery.querySelectorAll(".thumbnail-item")
-            const thumbnails = gallery_items.length / 2
+            const gallery_items = image_browser_grid_items(gallery)
+            const thumbnails = gallery_items.length
+            if (thumbnails === 0) return
             const set_btn = gradioApp().querySelector(`#${tab_base_tag}_image_browser .image_browser_set_index`)
             const curr_idx = parseInt(set_btn.getAttribute("img_index"))
-            let new_idx = curr_idx - 1
+            let new_idx = (isNaN(curr_idx) ? 0 : curr_idx) - 1
             if (new_idx < 0) {
                 new_idx = thumbnails - 1
             }
@@ -738,11 +858,12 @@ function image_browser_keydown() {
             image_browser_img_show_in_progress = true
             const tab_base_tag = image_browser_current_tab()
             const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
-            const gallery_items = gallery.querySelectorAll(".thumbnail-item")
-            const thumbnails = gallery_items.length / 2
+            const gallery_items = image_browser_grid_items(gallery)
+            const thumbnails = gallery_items.length
+            if (thumbnails === 0) return
             const set_btn = gradioApp().querySelector(`#${tab_base_tag}_image_browser .image_browser_set_index`)
             const curr_idx = parseInt(set_btn.getAttribute("img_index"))
-            let new_idx = curr_idx + 1
+            let new_idx = (isNaN(curr_idx) ? -1 : curr_idx) + 1
             if (new_idx > thumbnails - 1) {
                 new_idx = 0
             }
@@ -782,8 +903,8 @@ function image_browser_touch() {
         } else if (touchDiffX < -50) {
             const tab_base_tag = image_browser_current_tab()
             const gallery = gradioApp().querySelector(`#${tab_base_tag}_image_browser`)
-            const gallery_items = gallery.querySelectorAll(".thumbnail-item")
-            const thumbnails = gallery_items.length / 2
+            const gallery_items = image_browser_grid_items(gallery)
+            const thumbnails = gallery_items.length
             const set_btn = gradioApp().querySelector(`#${tab_base_tag}_image_browser .image_browser_set_index`)
             const curr_idx = parseInt(set_btn.getAttribute("img_index"))
             if (curr_idx + 1 < thumbnails) {

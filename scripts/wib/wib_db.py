@@ -297,31 +297,37 @@ def split_exif_data(info):
     return prompt, negative_prompt, key_value_pairs
 
 def update_exif_data(cursor, file, info):
-    prompt, negative_prompt, key_value_pairs = split_exif_data(info)
-    if key_value_pairs:
-        try:
-            cursor.execute('''
-            INSERT INTO exif_data (file, key, value)
-            VALUES (?, ?, ?)
-            ''', (file, "prompt", prompt))
-        except sqlite3.IntegrityError:
-            # Duplicate, delete all "file" entries and try again
-            cursor.execute('''
-            DELETE FROM exif_data
-            WHERE file = ?
-            ''', (file,))
-
-            cursor.execute('''
-            INSERT INTO exif_data (file, key, value)
-            VALUES (?, ?, ?)
-            ''', (file, "prompt", prompt))
-
+    if info == "0" or not info:
+        cursor.execute('''
+        DELETE FROM exif_data
+        WHERE file = ?
+        ''', (file,))
         cursor.execute('''
         INSERT INTO exif_data (file, key, value)
         VALUES (?, ?, ?)
-        ''', (file, "negative_prompt", negative_prompt))
+        ''', (file, "prompt", "0"))
+        return
+
+    prompt, negative_prompt, key_value_pairs = split_exif_data(info)
+    if key_value_pairs or prompt or negative_prompt:
+        cursor.execute('''
+        DELETE FROM exif_data
+        WHERE file = ?
+        ''', (file,))
+        cursor.execute('''
+        INSERT INTO exif_data (file, key, value)
+        VALUES (?, ?, ?)
+        ''', (file, "prompt", prompt if prompt != "" else "0"))
+
+        if negative_prompt != "":
+            cursor.execute('''
+            INSERT INTO exif_data (file, key, value)
+            VALUES (?, ?, ?)
+            ''', (file, "negative_prompt", negative_prompt))
 
         for (key, value) in key_value_pairs:
+            if key in ("prompt", "negative_prompt"):
+                continue
             try:
                 cursor.execute('''
                 INSERT INTO exif_data (file, key, value)
@@ -329,6 +335,11 @@ def update_exif_data(cursor, file, info):
                 ''', (file, key, value))
             except sqlite3.IntegrityError:
                 pass
+    else:
+        cursor.execute('''
+        INSERT OR REPLACE INTO exif_data (file, key, value)
+        VALUES (?, ?, ?)
+        ''', (file, "prompt", "0"))
 
     return
 
@@ -839,9 +850,29 @@ def load_exif_data(exif_cache):
         cursor.execute(query)
         rows = cursor.fetchall()
     for row in rows:
-        exif_cache[row[0]] = row[1]
+        val = row[1]
+        if val in ("prompt: 0\n", "prompt: 0\n, aesthetic_score: 0", "aesthetic_score: 0, prompt: 0\n"):
+            exif_cache[row[0]] = "0"
+        else:
+            exif_cache[row[0]] = val
 
     return exif_cache
+
+def load_size_data(size_cache=None):
+    if size_cache is None:
+        size_cache = {}
+    with transaction() as cursor:
+        cursor.execute('''
+        SELECT file, value
+        FROM exif_data
+        WHERE key = 'Size'
+        ''')
+        rows = cursor.fetchall()
+    for file, size in rows:
+        if size and "x" in size:
+            parts = size.split("x", 1)
+            size_cache[file] = (parts[0], parts[1])
+    return size_cache
 
 def load_exif_data_by_key(cache, key1, key2):
     with transaction() as cursor:

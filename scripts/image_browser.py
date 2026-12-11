@@ -1,4 +1,6 @@
 from PIL import Image, ImageOps, UnidentifiedImageError, ImageDraw
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from io import StringIO, BytesIO
 from itertools import chain
@@ -31,6 +33,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 import torch
 import traceback
@@ -71,6 +74,13 @@ try:
 except ImportError:
     pass
 
+try:
+    import piexif
+    import piexif.helper
+    piexif_installed = True
+except ImportError:
+    piexif_installed = False
+
 # Force reload wib_db, as it doesn't get reloaded otherwise, if an extension update is started from webui
 importlib.reload(wib_db)
 
@@ -84,8 +94,37 @@ image_ext_list = [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".svg", ".av
 video_ext_list = [".mp4", ".mov", ".avi", ".wmv", ".flv", ".mkv", ".webm", ".mpeg", ".mpg", ".3gp", ".ogv", ".m4v"]
 if not opencv_installed:
     video_ext_list = []
+image_ext_set = set(image_ext_list)
+video_ext_set = set(video_ext_list)
 exif_cache = {}
 aes_cache = {}
+size_cache = {}
+_listing_cache = OrderedDict()
+_LISTING_CACHE_MAX = 16
+_cache_gen = 0
+_AES_RE = re.compile(r"(?:aesthetic_score:|Score:)\s*(\d+(?:\.\d+)?)", flags=re.IGNORECASE)
+_SIZE_RE = re.compile(r"\bSize:\s*(\d+)x(\d+)", flags=re.IGNORECASE)
+_exif_db_lock = threading.Lock()
+_bg_exif_lock = threading.Lock()
+_bg_exif_pending = []
+_bg_exif_running = False
+
+
+def bump_listing_cache():
+    global _cache_gen
+    _cache_gen += 1
+    _listing_cache.clear()
+
+
+def _dir_mtime_ns(path: str):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def _dirs_unchanged(dir_mtimes) -> bool:
+    return all(_dir_mtime_ns(d) == mtime_ns for d, mtime_ns in dir_mtimes)
 none_select = "Nothing selected"
 refresh_symbol = "\U0001f504"  # 🔄
 up_symbol = "\U000025b2"  # ▲
@@ -138,6 +177,10 @@ path_maps = {
     "Extras": opts.outdir_samples or opts.outdir_extras_samples,
     favorite_tab_name: opts.outdir_save
 }
+if getattr(opts, "outdir_video_samples", ""):
+    path_maps["Video"] = opts.outdir_samples or opts.outdir_video_samples
+if getattr(opts, "outdir_audio_samples", ""):
+    path_maps["Audio"] = opts.outdir_samples or opts.outdir_audio_samples
 
 class ImageBrowserTab():
 
@@ -174,11 +217,6 @@ tabs_list = [ImageBrowserTab(tab) for tab in tabs_list]
 # Set temp_dir from webui settings, so gradio uses it
 if shared.opts.temp_dir != "":
     tempfile.tempdir = shared.opts.temp_dir
-    if forge:
-        # Workaround for forge: Its ui_tempdir seems to not use the temp_dir configuration
-        # The following makes sure, that onchange triggers after setting temp_dir
-        shared.opts.temp_dir = temp_temp
-        shared.opts.temp_dir = tempfile.tempdir
 
 debug_level_types = ["none", "warning log", "debug log", "javascript log", "capture logs to file"]
 
@@ -446,38 +484,38 @@ def save_image(file_name, filenames, page_index, turn_page_switch, dest_path):
             
             # Read image metadata
             try:
-                image = Image.open(file_name)
-                geninfo, items = images.read_info_from_image(image)
-                
-                # Parse generation parameters if available
-                if geninfo:
-                    # Use the already imported sendto module for parameter parsing
-                    parameters = sendto.parse_generation_parameters(geninfo, [])
-                else:
-                    parameters = {}
-                
-                # Create data structure expected by save_files
-                js_data = {
-                    "infotexts": [geninfo or ""],
-                    "index_of_first_image": 0,
-                    "width": image.width,
-                    "height": image.height,
-                    "sampler_name": parameters.get("Sampler", "Unknown"),
-                    "cfg_scale": parameters.get("CFG scale", 7.0),
-                    "steps": parameters.get("Steps", 20),
-                    "sd_model_name": parameters.get("Model", "Unknown"),
-                    "sd_model_hash": parameters.get("Model hash", "Unknown")
-                }
-                
-                # Prepare image data as expected by different save_files forks
-                if is_save_files_expects_tuple():
-                    images_data = [(image, None)]
-                else:
-                    with BytesIO() as buf:
-                        image.save(buf, format="PNG", optimize=True)
-                        encoded = base64.b64encode(buf.getbuffer()).decode("ascii")
+                with Image.open(file_name) as image:
+                    geninfo, items = images.read_info_from_image(image)
+                    
+                    # Parse generation parameters if available
+                    if geninfo:
+                        # Use the already imported sendto module for parameter parsing
+                        parameters = sendto.parse_generation_parameters(geninfo, [])
+                    else:
+                        parameters = {}
+                    
+                    # Create data structure expected by save_files
+                    js_data = {
+                        "infotexts": [geninfo or ""],
+                        "index_of_first_image": 0,
+                        "width": image.width,
+                        "height": image.height,
+                        "sampler_name": parameters.get("Sampler", "Unknown"),
+                        "cfg_scale": parameters.get("CFG scale", 7.0),
+                        "steps": parameters.get("Steps", 20),
+                        "sd_model_name": parameters.get("Model", "Unknown"),
+                        "sd_model_hash": parameters.get("Model hash", "Unknown")
+                    }
+                    
+                    # Prepare image data as expected by different save_files forks
+                    if is_save_files_expects_tuple():
+                        images_data = [(image.copy(), None)]
+                    else:
+                        with BytesIO() as buf:
+                            image.save(buf, format="PNG", optimize=True)
+                            encoded = base64.b64encode(buf.getbuffer()).decode("ascii")
 
-                    images_data = [encoded]
+                        images_data = [encoded]
 
                 # Temporarily change the output directory to our destination
                 original_outdir = shared.opts.outdir_save
@@ -549,6 +587,7 @@ def save_image(file_name, filenames, page_index, turn_page_switch, dest_path):
     else:
         message = "<div style='color:#999'>Image not found (may have been already moved)</div>"
 
+    bump_listing_cache()
     return message, filenames, page_index, turn_page_switch
 
 def delete_image(tab_base_tag_box, delete_num, name, filenames, image_index, visible_num, delete_confirm, turn_page_switch, image_page_list):
@@ -592,127 +631,220 @@ def delete_image(tab_base_tag_box, delete_num, name, filenames, image_index, vis
                 # If we reach this point (which we shouldn't), things are messed up, better force a page refresh
                 refresh = True
 
+    bump_listing_cache()
     if refresh:
         turn_page_switch += 1
         select_image = False
+        gallery_page_items = new_image_page_list
     else:
         select_image = True
+        gallery_page_items = get_thumbnail("image", new_image_page_list) if opts.image_browser_use_thumbnail else new_image_page_list
+        gallery_page_items = get_thumbnail("video", gallery_page_items)
 
-    return new_file_list, 1, turn_page_switch, visible_num, new_image_page_list, select_image, json.dumps(new_image_page_list)
+    return new_file_list, 1, turn_page_switch, visible_num, gallery_page_items, select_image, json.dumps(new_image_page_list)
 
-def traverse_all_files(curr_path, image_list, tab_base_tag_box, img_path_depth) -> List[Tuple[str, os.stat_result, str, int]]:
-    global current_depth
+def traverse_all_files(curr_path, image_list, tab_base_tag_box, img_path_depth, scanned_dirs=None, _depth=0) -> List[Tuple[str, os.stat_result]]:
     logger.debug(f"curr_path: {curr_path}")
-    if curr_path == "":
+    if not curr_path or not os.path.isdir(curr_path):
+        if curr_path and scanned_dirs is not None:
+            scanned_dirs.append((curr_path, None))
         return image_list
-    f_list = [(os.path.join(curr_path, entry.name), entry.stat()) for entry in os.scandir(curr_path)]
-    for f_info in f_list:
-        fname, fstat = f_info
-        if os.path.splitext(fname)[1] in image_ext_list or os.path.splitext(fname)[1] in video_ext_list:
-            image_list.append(f_info)
-        elif stat.S_ISDIR(fstat.st_mode):
-            if (opts.image_browser_with_subdirs and tab_base_tag_box != "image_browser_tab_others") or (tab_base_tag_box == "image_browser_tab_all") or (tab_base_tag_box == "image_browser_tab_others" and img_path_depth != 0 and (current_depth < img_path_depth or img_path_depth < 0)):
-                current_depth = current_depth + 1
-                image_list = traverse_all_files(fname, image_list, tab_base_tag_box, img_path_depth)
-                current_depth = current_depth - 1
+    if scanned_dirs is not None:
+        scanned_dirs.append((curr_path, _dir_mtime_ns(curr_path)))
+    recurse_subdirs = (
+        (opts.image_browser_with_subdirs and tab_base_tag_box != "image_browser_tab_others")
+        or (tab_base_tag_box == "image_browser_tab_all")
+        or (tab_base_tag_box == "image_browser_tab_others" and img_path_depth != 0 and (_depth < img_path_depth or img_path_depth < 0))
+    )
+    try:
+        with os.scandir(curr_path) as it:
+            entries = list(it)
+    except OSError as e:
+        logger.warning(f"traverse_all_files: cannot scan {curr_path}: {e}")
+        return image_list
+
+    for entry in entries:
+        ext = os.path.splitext(entry.name)[1].lower()
+        if ext in image_ext_set or ext in video_ext_set:
+            try:
+                image_list.append((entry.path, entry.stat()))
+            except OSError:
+                continue
+        elif recurse_subdirs:
+            try:
+                if entry.is_dir():
+                    traverse_all_files(entry.path, image_list, tab_base_tag_box, img_path_depth, scanned_dirs=scanned_dirs, _depth=_depth + 1)
+            except OSError:
+                continue
     return image_list
 
+
+def _extract_aes_and_size(text: str):
+    if not text or text == "0":
+        return "0", ("?", "?")
+    m_aes = _AES_RE.search(text)
+    aes_val = m_aes.group(1) if m_aes else "0"
+    m_size = _SIZE_RE.search(text)
+    size_pair = (m_size.group(1), m_size.group(2)) if m_size else ("?", "?")
+    return aes_val, size_pair
+
+
+def _read_standard_image_header(image: Image.Image):
+    items = (image.info or {}).copy()
+    geninfo = items.pop("parameters", None)
+    if "exif" in items and piexif_installed:
+        try:
+            exif = piexif.load(items["exif"])
+        except Exception:
+            exif = None
+        exif_comment = (exif or {}).get("Exif", {}).get(piexif.ExifIFD.UserComment, b"")
+        if exif_comment:
+            try:
+                exif_comment = piexif.helper.UserComment.load(exif_comment)
+            except ValueError:
+                exif_comment = exif_comment.decode("utf8", errors="ignore")
+            if exif_comment:
+                geninfo = exif_comment
+    elif "comment" in items:
+        comment = items["comment"]
+        geninfo = comment.decode("utf8", errors="ignore") if isinstance(comment, bytes) else comment
+
+    if items.get("Software") == "NovelAI" and not geninfo:
+        try:
+            json_info = json.loads(items["Comment"])
+            geninfo = (
+                f'{items.get("Description", "")}\n'
+                f'Negative prompt: {json_info.get("uc", "")}\n'
+                f'Steps: {json_info.get("steps", "")}, Sampler: {json_info.get("sampler", "Euler a")}, '
+                f'CFG scale: {json_info.get("scale", "")}, Seed: {json_info.get("seed", "")}, '
+                f'Size: {image.width}x{image.height}'
+            )
+        except Exception:
+            pass
+    return geninfo, items
+
+
+def _read_single_file_exif(filepath: str):
+    ext = os.path.splitext(filepath)[1].lower()
+    is_img = ext in image_ext_set
+    all_exif = None
+    header_size = None
+    if is_img:
+        try:
+            with Image.open(filepath) as image:
+                header_size = (str(image.width), str(image.height))
+                all_exif, _ = _read_standard_image_header(image)
+        except SyntaxError:
+            logger.warning(f"Extension and content don't match: {filepath}")
+        except UnidentifiedImageError as e:
+            logger.warning(f"UnidentifiedImageError: {e}")
+        except Image.DecompressionBombError as e:
+            logger.warning(f"DecompressionBombError: {e}: {filepath}")
+        except (PermissionError, FileNotFoundError) as e:
+            logger.warning(f"{type(e).__name__}: {e}: {filepath}")
+        except OSError as e:
+            if e.errno == 22:
+                logger.warning(f"Caught OSError with error code 22: {filepath}")
+            else:
+                logger.warning(f"OSError reading {filepath}: {e}")
+    if not all_exif:
+        txt_path = os.path.splitext(filepath)[0] + ".txt"
+        if os.path.isfile(txt_path):
+            try:
+                with open(txt_path, encoding="utf-8", errors="replace") as f:
+                    all_exif = f.read()
+            except OSError:
+                all_exif = None
+        if not all_exif:
+            if is_img:
+                logger.debug(f"cache_exif: No EXIF in image or txt file for {filepath}")
+            all_exif = "0"
+    aes_val, size_pair = _extract_aes_and_size(all_exif)
+    if size_pair == ("?", "?") and header_size is not None:
+        size_pair = header_size
+    return filepath, all_exif, aes_val, size_pair
+
+
+def _commit_scanned_exif(scanned):
+    if not scanned:
+        return
+    with _exif_db_lock:
+        with wib_db.transaction() as cursor:
+            for filepath, all_exif, aes_value, size_pair in scanned:
+                exif_cache[filepath] = all_exif
+                aes_cache[filepath] = aes_value
+                if size_pair != ("?", "?"):
+                    size_cache[filepath] = size_pair
+                elif filepath not in size_cache:
+                    size_cache[filepath] = size_pair
+                wib_db.update_exif_data(cursor, filepath, all_exif)
+                wib_db.update_exif_data_by_key(cursor, filepath, "aesthetic_score", aes_value)
+
+
+def _bg_exif_worker():
+    global _bg_exif_running
+    try:
+        while True:
+            with _bg_exif_lock:
+                if not _bg_exif_pending:
+                    _bg_exif_running = False
+                    return
+                batch = _bg_exif_pending[:200]
+                del _bg_exif_pending[:200]
+            todo = [fp for fp in batch if fp not in exif_cache or fp not in aes_cache]
+            if not todo:
+                continue
+            scanned = [_read_single_file_exif(fp) for fp in todo]
+            _commit_scanned_exif(scanned)
+    except Exception as e:
+        logger.warning(f"Background EXIF worker stopped: {e}")
+        with _bg_exif_lock:
+            _bg_exif_running = False
+
+
+def schedule_background_exif(filepaths):
+    global _bg_exif_running
+    missing = [fp for fp in filepaths if fp not in exif_cache or fp not in aes_cache]
+    if not missing:
+        return
+    missing.sort()
+    with _bg_exif_lock:
+        _bg_exif_pending[:] = missing
+        if not _bg_exif_running:
+            _bg_exif_running = True
+            t = threading.Thread(target=_bg_exif_worker, name="wib-bg-exif", daemon=True)
+            t.start()
+
+
 def cache_exif(fileinfos):
-    global exif_cache, aes_cache
+    global exif_cache, aes_cache, size_cache
+
+    missing = sorted({fi_info[0] for fi_info in fileinfos if fi_info[0] not in exif_cache or fi_info[0] not in aes_cache})
+    if not missing:
+        return
 
     if yappi_do:
         import yappi
         import pandas as pd
         yappi.set_clock_type("wall")
         yappi.start()
-    
+
     cache_exif_start = time.time()
-    new_exif = 0
-    new_aes = 0
-    with wib_db.transaction() as cursor:
-        for fi_info in fileinfos:
-            found_exif = False
-            found_aes = False
-            if fi_info[0] in exif_cache:
-                found_exif = True
-            if fi_info[0] in aes_cache:
-                found_aes = True
-            is_img = os.path.splitext(fi_info[0])[1] in image_ext_list
-            if not found_exif or not found_aes or not is_img:
-                exif_cache[fi_info[0]] = "0"
-                aes_cache[fi_info[0]] = "0"
-                if not is_img:
-                    allExif = False
-                else:
-                    try:
-                        image = Image.open(fi_info[0])
-                        (_, allExif, allExif_html) = modules.extras.run_pnginfo(image)
-                        image.close()
-                    except SyntaxError:
-                        allExif = False
-                        logger.warning(f"Extension and content don't match: {fi_info[0]}")
-                    except UnidentifiedImageError as e:
-                        allExif = False
-                        logger.warning(f"UnidentifiedImageError: {e}")
-                    except Image.DecompressionBombError as e:
-                        allExif = False
-                        logger.warning(f"DecompressionBombError: {e}: {fi_info[0]}")
-                    except PermissionError as e:
-                        allExif = False
-                        logger.warning(f"PermissionError: {e}: {fi_info[0]}")
-                    except FileNotFoundError as e:
-                        allExif = False
-                        logger.warning(f"FileNotFoundError: {e}: {fi_info[0]}")
-                    except OSError as e:
-                        if e.errno == 22:
-                            logger.warning(f"Caught OSError with error code 22: {fi_info[0]}")
-                        else:
-                            raise
-                if allExif:
-                    exif_cache[fi_info[0]] = allExif
-                    wib_db.update_exif_data(cursor, fi_info[0], allExif)
-                    new_exif = new_exif + 1
+    chunk_size = 500
+    max_workers = min(4, os.cpu_count() or 2)
+    for start in range(0, len(missing), chunk_size):
+        chunk = [fp for fp in missing[start:start + chunk_size] if fp not in exif_cache or fp not in aes_cache]
+        if not chunk:
+            continue
+        if len(chunk) >= 16:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                scanned = list(executor.map(_read_single_file_exif, chunk))
+        else:
+            scanned = [_read_single_file_exif(fp) for fp in chunk]
+        _commit_scanned_exif(scanned)
 
-                    m = re.search("(?:aesthetic_score:|Score:) (\d+.\d+)", allExif, flags=re.IGNORECASE)
-                    if m:
-                        aes_value = m.group(1)
-                    else:
-                        aes_value = "0"
-                    aes_cache[fi_info[0]] = aes_value
-                    wib_db.update_exif_data_by_key(cursor, fi_info[0], "aesthetic_score", aes_value)
-                    new_aes = new_aes + 1
-                else:
-                    try:
-                        filename = os.path.splitext(fi_info[0])[0] + ".txt"
-                        geninfo = ""
-                        with open(filename) as f:
-                            for line in f:
-                                geninfo += line
-                        exif_cache[fi_info[0]] = geninfo
-                        wib_db.update_exif_data_by_key(cursor, fi_info[0], geninfo)
-                        new_exif = new_exif + 1
-
-                        m = re.search("(?:aesthetic_score:|Score:) (\d+.\d+)", geninfo, flags=re.IGNORECASE)
-                        if m:
-                            aes_value = m.group(1)
-                        else:
-                            aes_value = "0"
-                        aes_cache[fi_info[0]] = aes_value
-                        wib_db.update_exif_data_by_key(cursor, fi_info[0], "aesthetic_score", aes_value)
-                        new_aes = new_aes + 1
-                    except Exception:
-                        if is_img:
-                            logger.warning(f"cache_exif: No EXIF in image or txt file for {fi_info[0]}")
-                        # Saved with defaults to not scan it again next time
-                        exif_cache[fi_info[0]] = "0"
-                        allExif = "0"
-                        wib_db.update_exif_data(cursor, fi_info[0], allExif)
-                        new_exif = new_exif + 1
-
-                        aes_value = "0"
-                        aes_cache[fi_info[0]] = aes_value
-                        wib_db.update_exif_data_by_key(cursor, fi_info[0], "aesthetic_score", aes_value)
-                        new_aes = new_aes + 1
+    new_exif = len(missing)
+    new_aes = len(missing)
 
     if yappi_do:
         yappi.stop()
@@ -724,20 +856,23 @@ def cache_exif(fileinfos):
         yappi.get_thread_stats().print_all()
 
     cache_exif_end = time.time()
-    logger.debug(f"cache_exif: {new_exif}/{len(fileinfos)} cache_aes: {new_aes}/{len(fileinfos)} {round(cache_exif_end - cache_exif_start, 1)} seconds")
+    logger.debug(f"cache_exif: {new_exif}/{len(fileinfos)} cache_aes: {new_aes}/{len(fileinfos)} {round(cache_exif_end - cache_exif_start, 3)} seconds")
 
 def exif_rebuild(maint_wait):
-    global exif_cache, aes_cache
+    global exif_cache, aes_cache, size_cache
     if opts.image_browser_scan_exif:
         logger.debug("Rebuild start")
         exif_dirs = wib_db.get_exif_dirs()
         exif_cache = {}
         aes_cache = {}
+        size_cache = {}
+        bump_listing_cache()
         for key, value in exif_dirs.items():
             if os.path.exists(key):
                 print(f"Rebuilding {key}")
                 fileinfos = traverse_all_files(key, [], "", 0)
                 cache_exif(fileinfos)
+        bump_listing_cache()
         logger.debug("Rebuild end")
         maint_last_msg = "Rebuild finished"
     else:
@@ -746,12 +881,17 @@ def exif_rebuild(maint_wait):
     return maint_wait, maint_last_msg
 
 def exif_delete_0(maint_wait):
-    global exif_cache, aes_cache
+    global exif_cache, aes_cache, size_cache
     if opts.image_browser_scan_exif:
-        with wib_db.transaction() as cursor:
-            wib_db.delete_exif_0(cursor)
-        exif_cache = wib_db.load_exif_data(exif_cache)
-        aes_cache = wib_db.load_aes_data(aes_cache)
+        with _bg_exif_lock:
+            _bg_exif_pending.clear()
+        with _exif_db_lock:
+            with wib_db.transaction() as cursor:
+                wib_db.delete_exif_0(cursor)
+            exif_cache = wib_db.load_exif_data({})
+            aes_cache = wib_db.load_exif_data_by_key({}, "aesthetic_score", "Score")
+            size_cache = wib_db.load_size_data({})
+        bump_listing_cache()
         maint_last_msg = "Delete finished"
     else:
         maint_last_msg = "Exif cache not enabled in settings"
@@ -778,6 +918,7 @@ def exif_update_dirs(maint_update_dirs_path_recorder, maint_update_dirs_exif_dat
             if maint_update_dirs_ranking:
                 wib_db.update_ranking_mult(cursor, maint_update_dirs_from, maint_update_dirs_to)
                 rows = rows + cursor.rowcount
+        bump_listing_cache()
         if rows == 0:
             maint_last_msg = "No rows updated"
         else:
@@ -829,6 +970,7 @@ def reapply_ranking(path_recorder, maint_wait):
                                 # Replace ranking of the found filename
                                 wib_db.replace_ranking(cursor, file, alternate_file, hash)
 
+    bump_listing_cache()
     maint_last_msg = "Rankings reapplied"
 
     return maint_wait, maint_last_msg
@@ -877,74 +1019,112 @@ def check_ext(ext):
                 break
     return found
 
-def exif_search(needle, haystack, use_regex):
-    # Convert both haystack and needle to lowercase for case-insensitive search
-    haystack = haystack.lower()
-    needle = needle.lower()
-    
+def _build_exif_matcher(needle: str, use_regex: bool):
     if use_regex:
-        # Set regex flags for dotall (dot matches newline) and ignore case
-        flags = re.DOTALL | re.IGNORECASE
-        pattern = re.compile(needle, flags)
-        return pattern.search(haystack) is not None
-    else:
-        # Function to parse and evaluate the logical expression
-        def parse_expression(expression):
-            # Split the expression by 'or' to handle OR logic first
-            or_parts = expression.split(" or ")
-            for part in or_parts:
-                # Split each part by 'and' to handle AND logic
-                and_parts = part.split(" and ")
-                # Check if all conditions in the AND part are satisfied
-                if all(
-                    (subpart[4:] not in haystack) if subpart.startswith("not ") 
-                    else (subpart in haystack) 
-                    for subpart in and_parts
-                ):
-                    return True
-            # Return False if none of the OR parts evaluate to True
-            return False
-        
-        return parse_expression(needle)
+        pattern = re.compile(needle, re.DOTALL | re.IGNORECASE)
+        return lambda haystack: pattern.search(haystack) is not None
+    needle_lc = needle.lower()
+    clauses = [[subpart for subpart in part.split(" and ")] for part in needle_lc.split(" or ")]
+
+    def _match(haystack: str) -> bool:
+        haystack_lc = haystack.lower()
+        for and_parts in clauses:
+            if all((sp[4:] not in haystack_lc) if sp.startswith("not ") else (sp in haystack_lc) for sp in and_parts):
+                return True
+        return False
+
+    return _match
+
+
+def exif_search(needle, haystack, use_regex):
+    return _build_exif_matcher(needle, use_regex)(haystack)
+
 
 def get_all_images(dir_name, sort_by, sort_order, keyword, tab_base_tag_box, img_path_depth, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max, exif_keyword, negative_prompt_search, use_regex):
-    global current_depth
     logger.debug("get_all_images")
-    current_depth = 0
+    keyword = keyword.strip(" ")
+    try:
+        depth_int = int(img_path_depth)
+    except (TypeError, ValueError):
+        depth_int = 0
+
+    cache_key = (
+        tab_base_tag_box,
+        dir_name,
+        depth_int,
+        bool(opts.image_browser_with_subdirs),
+        bool(opts.image_browser_scan_exif),
+        keyword,
+        sort_by,
+        sort_order,
+        ranking_filter,
+        str(ranking_filter_min),
+        str(ranking_filter_max),
+        str(aes_filter_min),
+        str(aes_filter_max),
+        exif_keyword,
+        negative_prompt_search,
+        bool(use_regex),
+        _cache_gen,
+    )
+    cached_entry = _listing_cache.get(cache_key)
+    if cached_entry is not None and _dirs_unchanged(cached_entry["dir_mtimes"]):
+        _listing_cache.move_to_end(cache_key)
+        return list(cached_entry["filenames"])
+
+    scanned_dirs = []
     fileinfos = []
     if tab_base_tag_box == "image_browser_tab_all":
+        dedup_files = {}
+        seen_roots = set()
         for path in path_maps.values():
-            list1 = fileinfos
-            list2 = traverse_all_files(os.path.realpath(path), [], tab_base_tag_box, img_path_depth)
-            tmp = dict(list1)
-            tmp.update(dict(list2))
-            fileinfos = list(tmp.items())
+            if not path:
+                continue
+            real_root = os.path.realpath(path)
+            if real_root in seen_roots:
+                continue
+            seen_roots.add(real_root)
+            for fname, fstat in traverse_all_files(real_root, [], tab_base_tag_box, depth_int, scanned_dirs=scanned_dirs):
+                dedup_files[fname] = fstat
+        fileinfos = list(dedup_files.items())
     else:
-        fileinfos = traverse_all_files(dir_name, [], tab_base_tag_box, img_path_depth)
-    
-    keyword = keyword.strip(" ")
-    
-    if opts.image_browser_scan_exif:
+        fileinfos = traverse_all_files(dir_name, [], tab_base_tag_box, depth_int, scanned_dirs=scanned_dirs)
+
+    needs_full_exif_now = bool(
+        opts.image_browser_scan_exif
+        and (
+            len(exif_keyword) != 0
+            or len(aes_filter_min) != 0
+            or len(aes_filter_max) != 0
+            or sort_by not in ("date", "path name", "random", "ranking")
+        )
+    )
+    if needs_full_exif_now:
         cache_exif(fileinfos)
-    
+
     if len(keyword) != 0:
-        fileinfos = [x for x in fileinfos if keyword.lower() in x[0].lower()]
-        filenames = [finfo[0] for finfo in fileinfos]
-    
-    if opts.image_browser_scan_exif:
+        kw_lc = keyword.lower()
+        fileinfos = [x for x in fileinfos if kw_lc in x[0].lower()]
+
+    if opts.image_browser_scan_exif and (needs_full_exif_now or ranking_filter != "All"):
         try:
-            # Use the retry mechanism for database operations and capture returned fileinfos
-            fileinfos = wib_db.execute_with_retry(lambda: _process_exif_data(fileinfos, exif_keyword, negative_prompt_search, use_regex, 
-                                                              ranking_filter, ranking_filter_min, ranking_filter_max, 
-                                                              aes_filter_min, aes_filter_max))
-            filenames = [finfo[0] for finfo in fileinfos]
+            with _exif_db_lock:
+                fileinfos = wib_db.execute_with_retry(
+                    lambda: _process_exif_data(
+                        fileinfos,
+                        exif_keyword,
+                        negative_prompt_search,
+                        use_regex,
+                        ranking_filter,
+                        ranking_filter_min,
+                        ranking_filter_max,
+                        aes_filter_min,
+                        aes_filter_max,
+                    )
+                )
         except Exception as e:
             logger.error(f"Database error in get_all_images: {str(e)}")
-            # Return what we have in case of error
-            filenames = [finfo[0] for finfo in fileinfos]
-    else:
-        filenames = [finfo[0] for finfo in fileinfos]
-    
+
     if sort_by == "date":
         if sort_order == up_symbol:
             fileinfos = sorted(fileinfos, key=lambda x: x[1].st_mtime)
@@ -953,9 +1133,9 @@ def get_all_images(dir_name, sort_by, sort_order, keyword, tab_base_tag_box, img
         filenames = [finfo[0] for finfo in fileinfos]
     elif sort_by == "path name":
         if sort_order == up_symbol:
-            fileinfos = sorted(fileinfos)
+            fileinfos = sorted(fileinfos, key=lambda x: x[0])
         else:
-            fileinfos = sorted(fileinfos, reverse=True)
+            fileinfos = sorted(fileinfos, key=lambda x: x[0], reverse=True)
         filenames = [finfo[0] for finfo in fileinfos]
     elif sort_by == "random":
         random.shuffle(fileinfos)
@@ -969,80 +1149,89 @@ def get_all_images(dir_name, sort_by, sort_order, keyword, tab_base_tag_box, img
             fileinfos = dict(sorted(finfo_ranked.items(), key=lambda x: (x[1], x[0])))
         else:
             fileinfos = dict(reversed(sorted(finfo_ranked.items(), key=lambda x: (x[1], x[0]))))
-        filenames = [finfo for finfo in fileinfos]
+        filenames = list(fileinfos.keys())
     else:
         sort_values = {}
         if exif_cache:
             pattern = re.compile("(?<=" + re.escape(sort_by + ":") + ").*?(?=(,|$))", flags=re.DOTALL | re.IGNORECASE)
             for fi_info in fileinfos:
-                match = pattern.search(exif_cache[fi_info[0]])
+                match = pattern.search(exif_cache.get(fi_info[0], "0"))
                 if match:
                     sort_values[fi_info[0]] = match.group().strip()
                 else:
                     sort_values[fi_info[0]] = "0"
-            if sort_by == "aesthetic_score" or sort_by == "cfg scale":
-                sort_float = True
-            else:
-                sort_float = False
+            sort_float = sort_by in ("aesthetic_score", "cfg scale")
 
             if sort_order == down_symbol:
                 if sort_float:
                     fileinfos = [x for x in fileinfos if sort_values[x[0]] != "0"]
                     fileinfos.sort(key=lambda x: float(sort_values[x[0]]), reverse=True)
-                    fileinfos = dict(fileinfos)
                 else:
-                    fileinfos = dict(reversed(sorted(fileinfos, key=lambda x: natural_keys(sort_values[x[0]]))))
+                    fileinfos = list(reversed(sorted(fileinfos, key=lambda x: natural_keys(sort_values[x[0]]))))
             else:
                 if sort_float:
                     fileinfos = [x for x in fileinfos if sort_values[x[0]] != "0"]
                     fileinfos.sort(key=lambda x: float(sort_values[x[0]]))
-                    fileinfos = dict(fileinfos)
                 else:
-                    fileinfos = dict(sorted(fileinfos, key=lambda x: natural_keys(sort_values[x[0]])))
-            filenames = [finfo for finfo in fileinfos]
+                    fileinfos = sorted(fileinfos, key=lambda x: natural_keys(sort_values[x[0]]))
+            filenames = [finfo[0] for finfo in fileinfos]
         else:
-            filenames = [finfo for finfo in fileinfos]
-    return filenames
+            filenames = [finfo[0] for finfo in fileinfos]
+
+    _listing_cache[cache_key] = {"dir_mtimes": scanned_dirs, "filenames": filenames}
+    while len(_listing_cache) > _LISTING_CACHE_MAX:
+        _listing_cache.popitem(last=False)
+    return list(filenames)
 
 def _process_exif_data(fileinfos, exif_keyword, negative_prompt_search, use_regex, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max):
     """Helper function to process EXIF data with transaction handling"""
-    with wib_db.transaction() as cursor:
-        if len(exif_keyword) != 0:
-            if use_regex:
-                regex_error = False
-                try:
-                    test_re = re.compile(exif_keyword, re.DOTALL)
-                except re.error as e:
-                    regex_error = True
-                    print(f"Regex error: {e}")
-            if (use_regex and not regex_error) or not use_regex:
-                if negative_prompt_search == "Yes":
-                    fileinfos = [x for x in fileinfos if exif_search(exif_keyword, exif_cache[x[0]], use_regex)]
-                else:
-                    result = []
-                    for file_info in fileinfos:
-                        file_name = file_info[0]
-                        file_exif = exif_cache[file_name]
-                        file_exif_lc = file_exif.lower()
-                        start_index = file_exif_lc.find(np)
-                        end_index = file_exif.find("\n", start_index)
-                        if negative_prompt_search == "Only":
-                            start_index = start_index + len(np)
-                            sub_string = file_exif[start_index:end_index].strip()
-                            if exif_search(exif_keyword, sub_string, use_regex):
-                                result.append(file_info)
-                        else:
-                            sub_string = file_exif[start_index:end_index].strip()
-                            file_exif = file_exif.replace(sub_string, "")
-                            
-                            if exif_search(exif_keyword, file_exif, use_regex):
-                                result.append(file_info)
-                    fileinfos = result
+    if len(exif_keyword) != 0:
+        matcher = None
+        if use_regex:
+            try:
+                matcher = _build_exif_matcher(exif_keyword, True)
+            except re.error as e:
+                print(f"Regex error: {e}")
+        else:
+            matcher = _build_exif_matcher(exif_keyword, False)
 
-        # Fill work files for further filtering
-        if len(aes_filter_min) != 0 or len(aes_filter_max) != 0 or ranking_filter != "All":
-            wib_db.fill_work_files(cursor, fileinfos)
-        
+        if matcher is not None:
+            if negative_prompt_search == "Yes":
+                fileinfos = [x for x in fileinfos if matcher(exif_cache.get(x[0], "0"))]
+            else:
+                result = []
+                for file_info in fileinfos:
+                    file_exif = exif_cache.get(file_info[0], "0")
+                    file_exif_lc = file_exif.lower()
+                    marker = np
+                    start_index = file_exif_lc.find(marker)
+                    if start_index == -1:
+                        marker = "negative prompt: "
+                        start_index = file_exif_lc.find(marker)
+                    if start_index == -1:
+                        if negative_prompt_search != "Only" and matcher(file_exif):
+                            result.append(file_info)
+                        continue
+                    end_index = file_exif.find("\n", start_index)
+                    if end_index == -1:
+                        end_index = len(file_exif)
+                    if negative_prompt_search == "Only":
+                        sub_string = file_exif[start_index + len(marker):end_index].strip()
+                        if matcher(sub_string):
+                            result.append(file_info)
+                    else:
+                        stripped = file_exif[:start_index] + file_exif[end_index:]
+                        if matcher(stripped):
+                            result.append(file_info)
+                fileinfos = result
+
+    need_db_filter = len(aes_filter_min) != 0 or len(aes_filter_max) != 0 or ranking_filter != "All"
+    if not need_db_filter:
+        return fileinfos
+
+    with wib_db.transaction() as cursor:
+        wib_db.fill_work_files(cursor, fileinfos)
+
         if len(aes_filter_min) != 0 or len(aes_filter_max) != 0:
             try:
                 aes_filter_min_num = float(aes_filter_min)
@@ -1054,7 +1243,7 @@ def _process_exif_data(fileinfos, exif_keyword, negative_prompt_search, use_rege
                 aes_filter_max_num = sys.float_info.max
 
             fileinfos = wib_db.filter_aes(cursor, fileinfos, aes_filter_min_num, aes_filter_max_num)
-            
+
         if ranking_filter != "All":
             ranking_filter_min_num = 1
             ranking_filter_max_num = 5
@@ -1073,92 +1262,142 @@ def _process_exif_data(fileinfos, exif_keyword, negative_prompt_search, use_rege
                     ranking_filter_max_num = 5
 
             fileinfos = wib_db.filter_ranking(cursor, fileinfos, ranking_filter, ranking_filter_min_num, ranking_filter_max_num)
-    
-    # Return the modified fileinfos list
+
     return fileinfos
 
 def hash_image_path(image_path):
+    cache_root = optimized_cache or os.path.join(tempfile.gettempdir(), "optimized")
     image_path_hash = hashlib.md5(image_path.encode("utf-8")).hexdigest()
-    cache_image_path = os.path.join(optimized_cache, image_path_hash + ".jpg")
-    cache_video_path = os.path.join(optimized_cache, image_path_hash + "_video.jpg")
+    cache_image_path = os.path.join(cache_root, image_path_hash + ".jpg")
+    cache_video_path = os.path.join(cache_root, image_path_hash + "_video.jpg")
     return cache_image_path, cache_video_path 
 
-def extract_video_frame(video_path, time, image_path):
+def extract_video_frame(video_path, time_sec, image_path):
     vidcap = cv2.VideoCapture(video_path)
-    vidcap.set(cv2.CAP_PROP_POS_MSEC, time * 1000)  # time in seconds
-    success, image = vidcap.read()
-    if success:
-        cv2.imwrite(image_path, image)
-    return success
+    try:
+        vidcap.set(cv2.CAP_PROP_POS_MSEC, time_sec * 1000)
+        success, frame = vidcap.read()
+        if not success:
+            vidcap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            success, frame = vidcap.read()
+        if success:
+            cv2.imwrite(image_path, frame)
+        return success
+    finally:
+        vidcap.release()
+
+
+def _build_single_thumbnail(args):
+    image_video, image_path, cache_image_path, cache_video_path, crop_square, thumb_size = args
+    try:
+        if image_video == "image":
+            src_path = image_path
+        else:
+            if not extract_video_frame(image_path, 1, cache_video_path):
+                return image_path
+            src_path = cache_video_path
+        with Image.open(src_path) as image:
+            try:
+                image.draft("RGB", (thumb_size * 2, thumb_size * 2))
+            except Exception:
+                pass
+            width, height = image.size
+            if crop_square:
+                side = min(width, height)
+                left = (width - side) / 2
+                top = (height - side) / 2
+                thumbnail = image.crop((left, top, left + side, top + side))
+            else:
+                side = max(width, height)
+                thumbnail = ImageOps.pad(image, (side, side), color="#000")
+    except OSError:
+        return image_path
+
+    try:
+        thumbnail.thumbnail((thumb_size, thumb_size))
+        if image_video == "video":
+            play_button_img = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
+            play_button_draw = ImageDraw.Draw(play_button_img)
+            play_button_draw.polygon([(20, 20), (80, 50), (20, 80)], fill="white")
+            play_button_img = play_button_img.resize((50, 50))
+
+            button_for_img = Image.new("RGBA", thumbnail.size, (0, 0, 0, 0))
+            button_for_img.paste(play_button_img, (thumbnail.width - play_button_img.width, thumbnail.height - play_button_img.height), mask=play_button_img)
+            thumbnail_play = Image.alpha_composite(thumbnail.convert("RGBA"), button_for_img)
+            thumbnail.close()
+            thumbnail = thumbnail_play
+            play_button_img.close()
+            button_for_img.close()
+        if thumbnail.mode != "RGB":
+            rgb_thumb = thumbnail.convert("RGB")
+            thumbnail.close()
+            thumbnail = rgb_thumb
+        try:
+            thumbnail.save(cache_image_path, "JPEG")
+            thumbnail.close()
+            return cache_image_path
+        except FileNotFoundError:
+            return thumbnail
+    except Exception:
+        thumbnail.close()
+        return image_path
+
 
 def get_thumbnail(image_video, image_list):
     global optimized_cache
     logger.debug(f"get_thumbnail with mode {image_video}")
-    optimized_cache = os.path.join(tempfile.gettempdir(),"optimized")
-    os.makedirs(optimized_cache,exist_ok=True)
-    thumbnail_list = []
-    for image_path in image_list:
-        if (image_video == "image" and os.path.splitext(image_path)[1] in image_ext_list) or (image_video == "video" and os.path.splitext(image_path)[1] in video_ext_list):
+    target_exts = image_ext_set if image_video == "image" else video_ext_set
+    if not target_exts or not any(os.path.splitext(p)[1].lower() in target_exts for p in image_list):
+        return list(image_list)
+
+    optimized_cache = os.path.join(tempfile.gettempdir(), "optimized")
+    os.makedirs(optimized_cache, exist_ok=True)
+    thumbnail_list = list(image_list)
+    pending_indices = []
+    pending_tasks = []
+    crop_square = bool(opts.image_browser_thumbnail_crop)
+    thumb_size = int(opts.image_browser_thumbnail_size)
+
+    for idx, image_path in enumerate(image_list):
+        if os.path.splitext(image_path)[1].lower() in target_exts:
             cache_image_path, cache_video_path = hash_image_path(image_path)
             if os.path.isfile(cache_image_path):
-                thumbnail_list.append(cache_image_path)
+                thumbnail_list[idx] = cache_image_path
             else:
-                try:
-                    if image_video == "image":
-                        image = Image.open(image_path)
-                    else:
-                        extract_video_frame(image_path, 1, cache_video_path)
-                        image = Image.open(cache_video_path)
-                except OSError:
-                    # If PIL cannot open the image, use the original path
-                    thumbnail_list.append(image_path)
-                    continue
-                width, height = image.size
-                left = (width - min(width, height)) / 2
-                top = (height - min(width, height)) / 2
-                right = (width + min(width, height)) / 2
-                bottom = (height + min(width, height)) / 2
-                thumbnail = image.crop((left, top, right, bottom)) if opts.image_browser_thumbnail_crop else ImageOps.pad(image, (max(width, height),max(width, height)), color="#000")
-                thumbnail.thumbnail((opts.image_browser_thumbnail_size, opts.image_browser_thumbnail_size))
+                pending_indices.append(idx)
+                pending_tasks.append((image_video, image_path, cache_image_path, cache_video_path, crop_square, thumb_size))
 
-                if image_video == "video":
-                    play_button_img = Image.new("RGBA", (100, 100), (0, 0, 0, 0))
-                    play_button_draw = ImageDraw.Draw(play_button_img)
-                    play_button_draw.polygon([(20, 20), (80, 50), (20, 80)], fill="white")
-                    play_button_img = play_button_img.resize((50, 50))
+    if len(pending_tasks) > 1:
+        max_workers = min(8, os.cpu_count() or 4)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            generated = list(executor.map(_build_single_thumbnail, pending_tasks))
+        for idx, res in zip(pending_indices, generated):
+            thumbnail_list[idx] = res
+    elif len(pending_tasks) == 1:
+        thumbnail_list[pending_indices[0]] = _build_single_thumbnail(pending_tasks[0])
 
-                    button_for_img = Image.new("RGBA", thumbnail.size, (0, 0, 0, 0))
-                    button_for_img.paste(play_button_img, (thumbnail.width - play_button_img.width, thumbnail.height - play_button_img.height), mask=play_button_img)
-                    thumbnail_play = Image.alpha_composite(thumbnail.convert("RGBA"), button_for_img)
-                    thumbnail.close()
-                    thumbnail = thumbnail_play                    
-                if thumbnail.mode != "RGB":
-                    thumbnail = thumbnail.convert("RGB")
-                try:
-                    thumbnail.save(cache_image_path, "JPEG")
-                    thumbnail_list.append(cache_image_path)
-                except FileNotFoundError:
-                    # Cannot save cache, use PIL object
-                    thumbnail_list.append(thumbnail)
-        else:
-            thumbnail_list.append(image_path)
     return thumbnail_list
 
 def set_tooltip_info(image_list):
     image_browser_img_info = {}
-    with wib_db.transaction() as cursor:
-        for filename in image_list:
-            x, y = wib_db.select_x_y(cursor, filename)
-            image_browser_img_info[filename] = {"x": x, "y": y}
+    missing = [fn for fn in image_list if fn not in size_cache]
+    if missing:
+        with _exif_db_lock:
+            with wib_db.transaction() as cursor:
+                for filename in missing:
+                    size_cache[filename] = wib_db.select_x_y(cursor, filename)
+    for filename in image_list:
+        x, y = size_cache.get(filename, ("?", "?"))
+        image_browser_img_info[filename] = {"x": x, "y": y}
 
-    image_browser_img_info_json = json.dumps(image_browser_img_info)
-    return image_browser_img_info_json
+    return json.dumps(image_browser_img_info)
 
 def get_image_page(img_path, page_index, filenames, keyword, sort_by, sort_order, tab_base_tag_box, img_path_depth, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max, exif_keyword, negative_prompt_search, use_regex):
     logger.debug("get_image_page")
+    hidden_panels = (gr.update(visible=False),) * 5
     if img_path == "":
-        return [], page_index, [],  "", "",  "", 0, "", None, "", "[]", False, gr.update(visible=False)
-        
+        return [], page_index, [], "", "", "", [], 0, "", None, "", "[]", False, gr.update(visible=False), "", *hidden_panels
+
     img_path, _ = pure_path(img_path)
     filenames = get_all_images(img_path, sort_by, sort_order, keyword, tab_base_tag_box, img_path_depth, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max, exif_keyword, negative_prompt_search, use_regex)
     page_index = int(page_index)
@@ -1167,11 +1406,17 @@ def get_image_page(img_path, page_index, filenames, keyword, sort_by, sort_order
     page_index = max_page_index if page_index == -1 else page_index
     page_index = 1 if page_index < 1 else page_index
     page_index = max_page_index if page_index > max_page_index else page_index
-    idx_frm = (page_index - 1) * num_of_imgs_per_page
+    idx_frm = max(0, (page_index - 1) * num_of_imgs_per_page)
     image_list = filenames[idx_frm:idx_frm + num_of_imgs_per_page]
 
-    if opts.image_browser_scan_exif and opts.image_browser_img_tooltips:
-        image_browser_img_info = set_tooltip_info(image_list)
+    if opts.image_browser_scan_exif:
+        if image_list:
+            cache_exif([(p, None) for p in image_list])
+        schedule_background_exif(filenames)
+        if opts.image_browser_img_tooltips:
+            image_browser_img_info = set_tooltip_info(image_list)
+        else:
+            image_browser_img_info = "[]"
     else:
         image_browser_img_info = "[]"
 
@@ -1181,14 +1426,34 @@ def get_image_page(img_path, page_index, filenames, keyword, sort_by, sort_order
         thumbnail_list = image_list
     thumbnail_list = get_thumbnail("video", thumbnail_list)
 
-    visible_num = num_of_imgs_per_page if  idx_frm + num_of_imgs_per_page < length else length % num_of_imgs_per_page 
-    visible_num = num_of_imgs_per_page if visible_num == 0 else visible_num
+    if length == 0:
+        visible_num = 0
+    else:
+        visible_num = num_of_imgs_per_page if idx_frm + num_of_imgs_per_page < length else length % num_of_imgs_per_page
+        visible_num = num_of_imgs_per_page if visible_num == 0 else visible_num
 
     load_info = "<div style='color:#999; font-size:10px' align='center'>"
-    load_info += f"{length} images in this directory, divided into {int((length + 1) // num_of_imgs_per_page  + 1)} pages"
+    load_info += f"{length} images in this directory, divided into {max_page_index} pages"
     load_info += "</div>"
 
-    return filenames, gr.update(value=page_index, label=f"Page Index ({page_index}/{max_page_index})"), thumbnail_list,  "", "",  "", visible_num, gr.update(value=load_info, visible=bool(load_info)), None, json.dumps(image_list), image_browser_img_info, False, gr.update(visible=False)
+    return (
+        filenames,
+        gr.update(value=page_index, label=f"Page Index ({page_index}/{max_page_index})"),
+        thumbnail_list,
+        "",
+        "",
+        "",
+        [],
+        visible_num,
+        gr.update(value=load_info, visible=bool(load_info)),
+        None,
+        json.dumps(image_list),
+        image_browser_img_info,
+        False,
+        gr.update(visible=False),
+        "",
+        *hidden_panels,
+    )
 
 def get_current_file(tab_base_tag_box, num, page_index, filenames):
     file = filenames[int(num) + int((page_index - 1) * num_of_imgs_per_page)]
@@ -1208,65 +1473,128 @@ def pnginfo2html(pnginfo, items):
 
     return info
 
-def show_image_info(tab_base_tag_box, num, page_index, filenames, turn_page_switch, image_gallery):
+def show_image_info(tab_base_tag_box, num, page_index, filenames, turn_page_switch, image_page_list, favorites_btn, to_dir_btn, panel_visibility_flags=(True, True, True, True, True)):
     logger.debug(f"show_image_info: tab_base_tag_box, num, page_index, len(filenames), num_of_imgs_per_page: {tab_base_tag_box}, {num}, {page_index}, {len(filenames)}, {num_of_imgs_per_page}")
 
     video_checkbox_panel = False
     video_checkbox = False
+    gallery_update = gr.update()
+    geninfo = ""
+    info = ""
+    prompt = ""
+    neg_prompt = ""
+    ranking_current = "None"
+    favorites_btn_upd, to_dir_btn_upd = update_move_text(favorites_btn, to_dir_btn)
 
-    if version.parse(gr.__version__) < version.parse(gradio4):
-        # Version for Gradio 3
-        image_gallery = [image["name"] for image in image_gallery]
-    elif version.parse(gr.__version__) >= version.parse(gradio4_new_gallery_syntax):
-        # Most up-to-date version
-        image_gallery = [image[0] for image in image_gallery]
-    else:
-        # Version for Gradio 4.0 - 4.15
-        image_gallery = [image_gallery_element.image.path for image_gallery_element in image_gallery.root]
+    try:
+        idx_on_page = int(num)
+    except (TypeError, ValueError):
+        idx_on_page = -1
 
-    if len(filenames) == 0:
-        # This should only happen if webui was stopped and started again and the user clicks on one of the still displayed images.
-        # The state with the filenames will be empty then. In that case we return None to prevent further errors and force a page refresh.
+    if len(filenames) == 0 or idx_on_page < 0:
         turn_page_switch += 1
-        file = None
-        tm =  None
-        hidden = ""
-        info = ""
+        file = ""
+        tm = ""
+        hidden = None
     else:
-        file_num = int(num) + int(
-            (page_index - 1) * num_of_imgs_per_page)
+        file_num = idx_on_page + int((page_index - 1) * num_of_imgs_per_page)
         if file_num >= len(filenames):
-            # Last image to the right is deleted, page refresh
             turn_page_switch += 1
-            file = None
-            tm =  None
-            hidden = ""
-            info = ""
+            file = ""
+            tm = ""
+            hidden = None
         else:
             file = filenames[file_num]
-            tm =   "<div style='color:#999' align='right'>" + time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(os.path.getmtime(file))) + "</div>"
-            if os.path.splitext(file)[1] in image_ext_list:
+            try:
+                tm = "<div style='color:#999' align='right'>" + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(file))) + "</div>"
+            except OSError:
+                tm = ""
+            ext = os.path.splitext(file)[1].lower()
+            cached_exif = exif_cache.get(file)
+            if ext in image_ext_set:
                 hidden = file
-                pnginfo = exif_cache.get(file)
-                if pnginfo and not opts.image_browser_info_add:
-                    items = {}
-                    info = pnginfo2html(pnginfo, items)
+                items = {}
+                if cached_exif == "0" and not opts.image_browser_info_add:
+                    geninfo = ""
+                    info = ""
                 else:
+                    raw_geninfo = None
                     try:
                         with Image.open(file) as image:
-                            _, geninfo, info = modules.extras.run_pnginfo(image)
-                    except UnidentifiedImageError as e:
-                        info = ""
-                        logger.warning(f"UnidentifiedImageError: {e}")
-                if opts.image_browser_use_thumbnail:
-                    image_gallery[int(num)] = filenames[file_num]
-            else:
-                cache_image_path, cache_video_path = hash_image_path(file)
-                video_checkbox_panel = True
-                hidden = cache_video_path
-                info = ""
+                            if cached_exif == "0":
+                                items = {k: v for k, v in (image.info or {}).items() if k != "parameters"}
+                            else:
+                                raw_geninfo, items = images.read_info_from_image(image)
+                    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as e:
+                        logger.warning(f"show_image_info: {e}")
+                    if not raw_geninfo and cached_exif != "0":
+                        txt_file = os.path.splitext(file)[0] + ".txt"
+                        if os.path.isfile(txt_file):
+                            try:
+                                with open(txt_file, encoding="utf-8", errors="replace") as f:
+                                    raw_geninfo = f.read()
+                            except OSError:
+                                pass
+                    geninfo = raw_geninfo or ""
+                    if geninfo or items:
+                        info = pnginfo2html(geninfo, items)
 
-    return file, tm, num, hidden, turn_page_switch, info, image_gallery, video_checkbox, gr.update(visible=video_checkbox_panel)
+                if opts.image_browser_use_thumbnail:
+                    try:
+                        page_files = json.loads(image_page_list) if image_page_list else []
+                    except json.JSONDecodeError:
+                        page_files = []
+                    if 0 <= idx_on_page < len(page_files):
+                        thumbs = get_thumbnail("video", get_thumbnail("image", page_files))
+                        thumbs[idx_on_page] = file
+                        gallery_update = thumbs
+            else:
+                _, cache_video_path = hash_image_path(file)
+                video_checkbox_panel = True
+                hidden = cache_video_path if os.path.isfile(cache_video_path) else None
+                if cached_exif and cached_exif != "0":
+                    txt_file = os.path.splitext(file)[0] + ".txt"
+                    if os.path.isfile(txt_file):
+                        try:
+                            with open(txt_file, encoding="utf-8", errors="replace") as f:
+                                geninfo = f.read()
+                        except OSError:
+                            geninfo = ""
+                info = pnginfo2html(geninfo, {}) if geninfo else ""
+
+            ranking_current, _ = get_ranking(file)
+            if openoutpaint:
+                prompt, neg_prompt = wib_db.select_prompts(file)
+                if prompt == "0":
+                    prompt = ""
+                if neg_prompt == "0":
+                    neg_prompt = ""
+
+    formatted_info = img_file_info_do_format(geninfo) if geninfo else []
+    has_selection = bool(file)
+    panel_updates = tuple(gr.update(visible=(has_selection and allow)) for allow in panel_visibility_flags)
+
+    return (
+        file,
+        tm,
+        num,
+        hidden,
+        turn_page_switch,
+        info,
+        gallery_update,
+        video_checkbox,
+        gr.update(visible=video_checkbox_panel),
+        geninfo,
+        formatted_info,
+        prompt,
+        neg_prompt,
+        ranking_current,
+        None,
+        "",
+        favorites_btn_upd,
+        to_dir_btn_upd,
+        *panel_updates,
+    )
 
 def warning_style(warning):
     warning_html = f"<div style='color:red'>{warning}</div>"
@@ -1328,33 +1656,38 @@ def img_file_name_changed(img_file_name, favorites_btn, to_dir_btn):
     return ranking_current, ranking, "", favorites_btn, to_dir_btn
 
 def update_exif(img_file_name, key, value):
-    image = Image.open(img_file_name)
-    geninfo, items = images.read_info_from_image(image)  
-    if geninfo is not None:
-        if f"{key}: " in geninfo:
-            if value == "None":
-                geninfo = re.sub(f", {key}: \d+(\.\d+)*", "", geninfo)
+    with Image.open(img_file_name) as image:
+        geninfo, items = images.read_info_from_image(image)
+        if geninfo is not None:
+            if f"{key}: " in geninfo:
+                if value == "None":
+                    geninfo = re.sub(f", {key}: \\d+(\\.\\d+)*", "", geninfo)
+                else:
+                    geninfo = re.sub(f"{key}: \\d+(\\.\\d+)*", f"{key}: {value}", geninfo)
             else:
-                geninfo = re.sub(f"{key}: \d+(\.\d+)*", f"{key}: {value}", geninfo)
-        else:
-            geninfo = f"{geninfo}, {key}: {value}"
-    
-    original_time = os.path.getmtime(img_file_name)
-    images.save_image(image, os.path.dirname(img_file_name), "", extension=os.path.splitext(img_file_name)[1][1:], info=geninfo, forced_filename=os.path.splitext(os.path.basename(img_file_name))[0], save_to_dirs=False)
+                geninfo = f"{geninfo}, {key}: {value}"
+
+        original_time = os.path.getmtime(img_file_name)
+        images.save_image(image, os.path.dirname(img_file_name), "", extension=os.path.splitext(img_file_name)[1][1:], info=geninfo, forced_filename=os.path.splitext(os.path.basename(img_file_name))[0], save_to_dirs=False)
     os.utime(img_file_name, (original_time, original_time))
+    if geninfo:
+        exif_cache[img_file_name] = geninfo
+        with wib_db.transaction() as cursor:
+            wib_db.update_exif_data(cursor, img_file_name, geninfo)
     return geninfo
 
 def update_ranking(img_file_name, ranking_current, ranking, img_file_info):
     # ranking = None is different than ranking = "None"! None means no radio button selected. "None" means radio button called "None" selected.
-    if ranking is None or os.path.splitext(img_file_name)[1] not in image_ext_list:
-        return ranking_current, None, img_file_info
+    if ranking is None or not img_file_name or os.path.splitext(img_file_name)[1].lower() not in image_ext_set:
+        return ranking_current, None, img_file_info, img_file_info_do_format(img_file_info) if img_file_info else []
 
     saved_ranking, _ = get_ranking(img_file_name)
     if saved_ranking != ranking:
         wib_db.update_ranking(img_file_name, ranking)
         if opts.image_browser_ranking_pnginfo:
             img_file_info = update_exif(img_file_name, "Ranking", ranking)
-    return ranking, None, img_file_info
+        bump_listing_cache()
+    return ranking, None, img_file_info, img_file_info_do_format(img_file_info) if img_file_info else []
 
 def show_video(video_checkbox, img_file_name):
     if video_checkbox:
@@ -1394,7 +1727,7 @@ def forge_classic_bind_buttons(buttons, send_image, send_generate_info):
         register_paste_params_button(ParamBinding(paste_button=button, tabname=tabname, source_text_component=source_text_component, source_image_component=send_image, source_tabname=source_tabname))
 
 def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
-    global init, exif_cache, aes_cache, openoutpaint, controlnet, js_dummy_return, show_progress_setting
+    global init, exif_cache, aes_cache, size_cache, openoutpaint, controlnet, js_dummy_return, show_progress_setting
     dir_name = None
     others_dir = False
     maint = False
@@ -1406,6 +1739,7 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
     if init:
         exif_cache = wib_db.load_exif_data(exif_cache)
         aes_cache = wib_db.load_exif_data_by_key(aes_cache, "aesthetic_score", "Score")
+        size_cache = wib_db.load_size_data(size_cache)
         init = False
     
     path_recorder, path_recorder_formatted, path_recorder_unformatted = read_path_recorder()
@@ -1749,10 +2083,15 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
     sort_by.change(lambda s:(1, s + 1), inputs=[turn_page_switch], outputs=[page_index, turn_page_switch], show_progress=show_progress_setting)
     page_index.submit(lambda s: s + 1, inputs=[turn_page_switch], outputs=[turn_page_switch], show_progress=show_progress_setting)
     renew_page.click(lambda s: s + 1, inputs=[turn_page_switch], outputs=[turn_page_switch], show_progress=show_progress_setting)
-    refresh_index_button.click(lambda p, s:(p, s + 1), inputs=[page_index, turn_page_switch], outputs=[page_index, turn_page_switch], show_progress=show_progress_setting)
+    def _refresh_index(p, s):
+        bump_listing_cache()
+        return p, s + 1
+
+    refresh_index_button.click(_refresh_index, inputs=[page_index, turn_page_switch], outputs=[page_index, turn_page_switch], show_progress=show_progress_setting)
     img_path_depth.change(lambda s: s + 1, inputs=[turn_page_switch], outputs=[turn_page_switch], show_progress=show_progress_setting)
 
     hide_on_thumbnail_view = [delete_panel, button_panel, ranking_panel, to_dir_panel, info_add_panel]
+    panel_visibility_flags = tuple(panel not in override_hidden for panel in hide_on_thumbnail_view)
 
     sort_order.click(
         fn=sort_order_flip,
@@ -1770,12 +2109,6 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
         fn=img_file_info_format_visibility,
         inputs=[img_file_info_format],
         outputs=[img_file_info, img_file_info_formatted],
-        show_progress=show_progress_setting
-    )
-    img_file_info.change(
-        fn=img_file_info_do_format,
-        inputs=[img_file_info],
-        outputs=[img_file_info_formatted],
         show_progress=show_progress_setting
     )
 
@@ -1849,11 +2182,44 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
     )
 
     # other functions
+    def _show_image_info_for_tab(tab_tag, num, p_idx, fnames, t_switch, page_list_json, fav_btn_val, dir_btn_val):
+        return show_image_info(
+            tab_tag,
+            num,
+            p_idx,
+            fnames,
+            t_switch,
+            page_list_json,
+            fav_btn_val,
+            dir_btn_val,
+            panel_visibility_flags=panel_visibility_flags,
+        )
+
     set_index.click(
-        fn=show_image_info,
+        fn=_show_image_info_for_tab,
         _js="image_browser_get_current_img",
-        inputs=[tab_base_tag_box, image_index, page_index, filenames, turn_page_switch, image_gallery],
-        outputs=[img_file_name, img_file_time, image_index, hidden, turn_page_switch, img_file_info_add, image_gallery, video_checkbox, video_checkbox_panel],
+        inputs=[tab_base_tag_box, image_index, page_index, filenames, turn_page_switch, image_page_list, favorites_btn, to_dir_btn],
+        outputs=[
+            img_file_name,
+            img_file_time,
+            image_index,
+            hidden,
+            turn_page_switch,
+            img_file_info_add,
+            image_gallery,
+            video_checkbox,
+            video_checkbox_panel,
+            img_file_info,
+            img_file_info_formatted,
+            image_browser_prompt,
+            image_browser_neg_prompt,
+            ranking_current,
+            ranking,
+            collected_warning,
+            favorites_btn,
+            to_dir_btn,
+            *hide_on_thumbnail_view,
+        ],
         show_progress=show_progress_setting
     ).then(
         fn=None,
@@ -1863,15 +2229,10 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
         show_progress=show_progress_setting
     )
 
-    set_index.click(fn=lambda:(gr.update(visible=delete_panel not in override_hidden), gr.update(visible=button_panel not in override_hidden), gr.update(visible=ranking_panel not in override_hidden), gr.update(visible=to_dir_panel not in override_hidden), gr.update(visible=info_add_panel not in override_hidden)), inputs=None, outputs=hide_on_thumbnail_view, show_progress=show_progress_setting)
-
     favorites_btn.click(save_image, inputs=[img_file_name, filenames, page_index, turn_page_switch, favorites_path], outputs=[collected_warning, filenames, page_index, turn_page_switch], show_progress=show_progress_setting)
-    img_file_name.change(img_file_name_changed, inputs=[img_file_name, favorites_btn, to_dir_btn], outputs=[ranking_current, ranking, collected_warning, favorites_btn, to_dir_btn], show_progress=show_progress_setting)
-   
-    hidden.change(fn=run_pnginfo, inputs=[hidden, img_path, img_file_name], outputs=[info1, img_file_info, info2, image_browser_prompt, image_browser_neg_prompt], show_progress=show_progress_setting)
-    
+
     #ranking
-    ranking.change(update_ranking, inputs=[img_file_name, ranking_current, ranking, img_file_info], outputs=[ranking_current, ranking, img_file_info], show_progress=show_progress_setting)
+    ranking.change(update_ranking, inputs=[img_file_name, ranking_current, ranking, img_file_info], outputs=[ranking_current, ranking, img_file_info, img_file_info_formatted], show_progress=show_progress_setting)
 
     try:
         sendto.bind_buttons(send_to_buttons, hidden, img_file_info)
@@ -1905,7 +2266,24 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
         turn_page_switch.change(
             fn=get_image_page, 
             inputs=[img_path, page_index, filenames, filename_keyword_search, sort_by, sort_order, tab_base_tag_box, img_path_depth, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max, exif_keyword_search, negative_prompt_search, use_regex], 
-            outputs=[filenames, page_index, image_gallery, img_file_name, img_file_time, img_file_info, visible_img_num, warning_box, hidden, image_page_list, image_browser_img_info, video_checkbox, video_checkbox_panel],
+            outputs=[
+                filenames,
+                page_index,
+                image_gallery,
+                img_file_name,
+                img_file_time,
+                img_file_info,
+                img_file_info_formatted,
+                visible_img_num,
+                warning_box,
+                hidden,
+                image_page_list,
+                image_browser_img_info,
+                video_checkbox,
+                video_checkbox_panel,
+                collected_warning,
+                *hide_on_thumbnail_view,
+            ],
             show_progress=show_progress_setting
         ).then(
             fn=None,
@@ -1914,7 +2292,6 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
             outputs=[js_dummy_return],
             show_progress=show_progress_setting
         )
-        turn_page_switch.change(fn=lambda:(gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False)), inputs=None, outputs=hide_on_thumbnail_view, show_progress=show_progress_setting)
         sendto_openoutpaint.click(
             fn=None,
             inputs=[tab_base_tag_box, image_index, image_browser_prompt, image_browser_neg_prompt],
