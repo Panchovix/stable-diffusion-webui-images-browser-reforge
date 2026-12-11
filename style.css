@@ -107,12 +107,55 @@ button[id$='_image_browser_del_img_btn'] {
 .image_browser_file_info_formatted {
   width: 100%;
 }
-.image_browser_file_info_formatted th {
-  display: none;
+.image_browser_file_info_formatted .ib-info-label {
+  margin-bottom: var(--size-2, 8px);
+  color: var(--block-label-text-color);
+  font-size: var(--block-label-text-size);
+  line-height: var(--line-sm);
 }
-.image_browser_file_info_formatted td:first-child {
+.image_browser_file_info_formatted .ib-info-table-wrap {
+  max-height: 480px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--border-color-primary);
+  border-radius: var(--table-radius, 8px);
+  background: var(--background-fill-primary);
+}
+.image_browser_file_info_formatted .ib-info-empty {
+  min-height: 42px;
+}
+.image_browser_file_info_formatted table.ib-info-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  border-spacing: 0;
+  font-family: var(--font-mono);
+  font-size: var(--input-text-size, 14px);
+  line-height: var(--line-md, 1.5);
+  color: var(--body-text-color);
+}
+.image_browser_file_info_formatted table.ib-info-table tr {
+  border-bottom: 1px solid var(--border-color-primary);
+  background: var(--table-even-background-fill, var(--background-fill-primary));
+}
+.image_browser_file_info_formatted table.ib-info-table tr:nth-child(odd) {
+  background: var(--table-odd-background-fill, var(--background-fill-secondary));
+}
+.image_browser_file_info_formatted table.ib-info-table tr:last-child {
+  border-bottom: none;
+}
+.image_browser_file_info_formatted table.ib-info-table td {
+  padding: 8px 10px;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.image_browser_file_info_formatted table.ib-info-table td:first-child {
   width: 30%;
+  border-right: 1px solid var(--border-color-primary);
 }
-.image_browser_file_info_formatted td:not(:first-child) {
+.image_browser_file_info_formatted table.ib-info-table td:last-child {
   width: 70%;
 }

@@ -16,6 +16,7 @@ import codecs
 import csv
 import gradio as gr
 import hashlib
+import html
 import importlib
 import inspect
 import json
@@ -1396,7 +1397,7 @@ def get_image_page(img_path, page_index, filenames, keyword, sort_by, sort_order
     logger.debug("get_image_page")
     hidden_panels = (gr.update(visible=False),) * 5
     if img_path == "":
-        return [], page_index, [], "", "", "", [], 0, "", None, "", "[]", False, gr.update(visible=False), "", *hidden_panels
+        return [], page_index, [], "", "", "", img_file_info_do_format_html(""), 0, "", None, "", "[]", False, gr.update(visible=False), "", *hidden_panels
 
     img_path, _ = pure_path(img_path)
     filenames = get_all_images(img_path, sort_by, sort_order, keyword, tab_base_tag_box, img_path_depth, ranking_filter, ranking_filter_min, ranking_filter_max, aes_filter_min, aes_filter_max, exif_keyword, negative_prompt_search, use_regex)
@@ -1443,7 +1444,7 @@ def get_image_page(img_path, page_index, filenames, keyword, sort_by, sort_order
         "",
         "",
         "",
-        [],
+        img_file_info_do_format_html(""),
         visible_num,
         gr.update(value=load_info, visible=bool(load_info)),
         None,
@@ -1570,7 +1571,7 @@ def show_image_info(tab_base_tag_box, num, page_index, filenames, turn_page_swit
                 if neg_prompt == "0":
                     neg_prompt = ""
 
-    formatted_info = img_file_info_do_format(geninfo) if geninfo else []
+    formatted_info = img_file_info_do_format_html(geninfo)
     has_selection = bool(file)
     panel_updates = tuple(gr.update(visible=(has_selection and allow)) for allow in panel_visibility_flags)
 
@@ -1679,7 +1680,7 @@ def update_exif(img_file_name, key, value):
 def update_ranking(img_file_name, ranking_current, ranking, img_file_info):
     # ranking = None is different than ranking = "None"! None means no radio button selected. "None" means radio button called "None" selected.
     if ranking is None or not img_file_name or os.path.splitext(img_file_name)[1].lower() not in image_ext_set:
-        return ranking_current, None, img_file_info, img_file_info_do_format(img_file_info) if img_file_info else []
+        return ranking_current, None, img_file_info, img_file_info_do_format_html(img_file_info)
 
     saved_ranking, _ = get_ranking(img_file_name)
     if saved_ranking != ranking:
@@ -1687,7 +1688,7 @@ def update_ranking(img_file_name, ranking_current, ranking, img_file_info):
         if opts.image_browser_ranking_pnginfo:
             img_file_info = update_exif(img_file_name, "Ranking", ranking)
         bump_listing_cache()
-    return ranking, None, img_file_info, img_file_info_do_format(img_file_info) if img_file_info else []
+    return ranking, None, img_file_info, img_file_info_do_format_html(img_file_info)
 
 def show_video(video_checkbox, img_file_name):
     if video_checkbox:
@@ -1709,15 +1710,31 @@ def img_file_info_format_visibility(img_file_info_format):
 
 def img_file_info_do_format(img_file_info):
     img_file_info_formatted = []
+    if not img_file_info:
+        return img_file_info_formatted
     prompt, negative_prompt, key_value_pairs = wib_db.split_exif_data(img_file_info)
     if key_value_pairs:
         key_value_pairs.append(("Prompt", prompt))
         key_value_pairs.append(("Negative prompt", negative_prompt))
         # Sort the key_value_pairs by the order in img_file_info_order
-        img_file_info_order = opts.image_browser_info_order.split(",")
+        img_file_info_order = [s.strip() for s in opts.image_browser_info_order.split(",")]
         key_value_pairs = sorted(key_value_pairs, key=lambda pair: (img_file_info_order.index(pair[0]) if pair[0] in img_file_info_order else len(img_file_info_order), pair[0]))
         img_file_info_formatted = key_value_pairs
     return img_file_info_formatted
+
+
+def img_file_info_do_format_html(img_file_info):
+    pairs = img_file_info_do_format(img_file_info)
+    if not pairs:
+        return '<div class="ib-info-label">Generation Info</div><div class="ib-info-table-wrap ib-info-empty"></div>'
+    rows_html = "".join(
+        f"<tr><td>{html.escape(str(k))}</td><td>{html.escape(str(v))}</td></tr>"
+        for k, v in pairs
+    )
+    return (
+        '<div class="ib-info-label">Generation Info</div>'
+        f'<div class="ib-info-table-wrap"><table class="ib-info-table"><tbody>{rows_html}</tbody></table></div>'
+    )
 
 def forge_classic_bind_buttons(buttons, send_image, send_generate_info):
     for tabname, button in buttons.items():
@@ -1880,7 +1897,7 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                             img_file_info_format = gr.Checkbox(value=opts.image_browser_info_format, label="Formatted display")
                         with gr.Row():
                             img_file_info = gr.Textbox(label="Generation Info", interactive=False, lines=6, visible=not opts.image_browser_info_format)
-                            img_file_info_formatted = gr.DataFrame(label="Generation Info", headers=["Key", "Value"], wrap=True, interactive=False, visible=opts.image_browser_info_format, elem_classes="image_browser_file_info_formatted")
+                            img_file_info_formatted = gr.HTML(value=img_file_info_do_format_html(""), visible=opts.image_browser_info_format, elem_classes="image_browser_file_info_formatted")
                     with gr.Row() as filename_panel:
                         img_file_name = gr.Textbox(value="", label="File Name", interactive=False)
                     with gr.Row() as filetime_panel:
