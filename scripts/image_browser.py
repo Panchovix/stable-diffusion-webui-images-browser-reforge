@@ -381,6 +381,8 @@ def read_path_recorder():
 def pure_path(path):
     if path == []:
         return path, 0
+    if not isinstance(path, str) or not path:
+        return "", 0
     match = re.search(r" \[(\d+)\]$", path)
     if match:
         path = path[:match.start()]
@@ -1620,7 +1622,7 @@ def change_dir(change_dir_type, img_dir, path_recorder, load_switch, img_path_br
 
     # Selected with dropdown, but nothing actually selected
     if change_dir_type == "dropdown" and img_dir == none_select:
-        return warning, img_path_browser, True, path_recorder, load_switch, img_dir, img_path_depth_org
+        return warning, True, img_path_browser, path_recorder, load_switch, img_dir, img_path_depth_org
 
     img_dir, img_path_depth = pure_path(img_dir)
     try:
