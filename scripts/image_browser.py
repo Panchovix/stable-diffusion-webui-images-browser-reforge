@@ -1842,15 +1842,11 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                         with gr.Row():
                             video_element = gr.Video(visible=False, width=opts.image_browser_video_x, height=opts.image_browser_video_y)
                     with gr.Row():
-                        if version.parse(gr.__version__) < version.parse(gradio3_new_gallery_syntax):
-                            # Version for Gradio 3
-                            image_gallery = gr.Gallery(show_label=False, elem_id=f"{tab.base_tag}_image_browser_gallery").style(columns=opts.image_browser_page_columns, height=("max-content" if opts.image_browser_height_auto else None))
-                        elif version.parse(gr.__version__) >= version.parse(gradio4_new_gallery_syntax):
-                            # Most up-to-date version
-                            image_gallery = gr.Gallery(show_label=False, elem_id=f"{tab.base_tag}_image_browser_gallery", interactive=False, columns=opts.image_browser_page_columns, height=("max-content" if opts.image_browser_height_auto else None))
-                        else:
-                            # Version for Gradio 4.0 - 4.15
+                        if version.parse(gr.__version__) < version.parse(gradio4_new_gallery_syntax):
                             image_gallery = gr.Gallery(show_label=False, elem_id=f"{tab.base_tag}_image_browser_gallery", columns=opts.image_browser_page_columns, height=("max-content" if opts.image_browser_height_auto else None))
+                        else:
+                            # Most up-to-date version (Gradio >= 4.16 / 6.x)
+                            image_gallery = gr.Gallery(show_label=False, elem_id=f"{tab.base_tag}_image_browser_gallery", interactive=False, columns=opts.image_browser_page_columns, height=("max-content" if opts.image_browser_height_auto else None))
                     if opts.image_browser_video_pos == "Below":
                         with gr.Row():
                             video_element = gr.Video(visible=False, width=opts.image_browser_video_x, height=opts.image_browser_video_y)
@@ -1861,7 +1857,7 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                         with gr.Column(scale=3):
                             delete = gr.Button("Delete", elem_id=f"{tab.base_tag}_image_browser_del_img_btn")
                     with gr.Row() as info_add_panel:
-                        with gr.Box(visible=opts.image_browser_info_add):
+                        with gr.Group(visible=opts.image_browser_info_add):
                             gr.HTML("<h3>Additional Generation Info</h3>")
                             img_file_info_add = gr.HTML()
 
@@ -1871,13 +1867,13 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                         sort_order = ToolButton(value=down_symbol)
                     with gr.Row() as filename_search_panel:
                         filename_keyword_search = gr.Textbox(value="", label="Filename keyword search")
-                    with gr.Box() as exif_search_panel:
+                    with gr.Group() as exif_search_panel:
                         with gr.Row():
                                 exif_keyword_search = gr.Textbox(value="", label="EXIF keyword search")
                                 negative_prompt_search = gr.Radio(value="No", choices=["No", "Yes", "Only"], label="Search negative prompt", interactive=True)
                         with gr.Row(elem_classes="exif-search-panel"):
                                 use_regex = gr.Checkbox(value=False, label=r"regex - e.g. ^(?!.*Hires).*$")
-                    with gr.Box() as ranking_filter_panel:
+                    with gr.Group() as ranking_filter_panel:
                         with gr.Row():
                             ranking_filter = gr.Radio(value="All", choices=["All", "1", "2", "3", "4", "5", "None", "Min-max"], label="Ranking filter", interactive=True)
                         with gr.Row():
@@ -1888,11 +1884,11 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                         with gr.Row():
                             with gr.Column():
                                 gr.HTML("<p class='no-gap-top mb-0 text-subdued'>Choose Min-max to activate these controls<p>")
-                    with gr.Box() as aesthetic_score_filter_panel:
+                    with gr.Group() as aesthetic_score_filter_panel:
                         with gr.Row():
                             aes_filter_min = gr.Textbox(value="", label="Minimum score")
                             aes_filter_max = gr.Textbox(value="", label="Maximum score")
-                    with gr.Box() as generation_info_panel:
+                    with gr.Group() as generation_info_panel:
                         with gr.Row():
                             img_file_info_format = gr.Checkbox(value=opts.image_browser_info_format, label="Formatted display")
                         with gr.Row():
@@ -1950,7 +1946,7 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
                     with gr.Row():
                         collected_warning = gr.HTML()
 
-                    with gr.Row(visible=False):
+                    with gr.Group(visible="hidden"):
                         renew_page = gr.Button("Renew Page", elem_id=f"{tab.base_tag}_image_browser_renew_page")
                         visible_img_num = gr.Number()                     
                         tab_base_tag_box = gr.Textbox(tab.base_tag)
@@ -2379,8 +2375,8 @@ def on_ui_tabs():
         if version.parse(gr.__version__) < version.parse(gradio_min):
             gr.HTML(f'<p style="color: red; font-weight: bold;">You are running Gradio version {gr.__version__}. This version of the extension requires at least Gradio version {gradio_min}.</p><p style="color: red; font-weight: bold;">For more details see <a href="https://github.com/AlUlkesh/stable-diffusion-webui-images-browser/issues/116#issuecomment-1493259585" target="_blank">https://github.com/AlUlkesh/stable-diffusion-webui-images-browser/issues/116#issuecomment-1493259585</a></p>')
         else:
+            js_dummy_return = gr.Textbox(interactive=False, visible="hidden")
             with gr.Tabs(elem_id="image_browser_tabs_container") as tabs:
-                js_dummy_return = gr.Textbox(interactive=False, visible=False)
                 for i, tab in enumerate(tabs_list):
                     with gr.Tab(tab.name, elem_id=f"{tab.base_tag}_image_browser_container") as current_gr_tab:
                         with gr.Blocks(analytics_enabled=False):
