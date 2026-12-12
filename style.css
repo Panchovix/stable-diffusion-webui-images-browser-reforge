@@ -91,12 +91,15 @@ button[id$='_image_browser_del_img_btn'] {
   margin-top: var(--spacing-sm);
 }
 
-#tab_image_browser .gradio-dropdown ul.options li.item {
+#tab_image_browser .gradio-dropdown ul.options li.item,
+#tab_image_browser .gradio-dropdown .option-list [role="option"],
+#tab_image_browser .gradio-dropdown .option-list li.item {
   white-space: wrap;
   word-break: break-all;
 }
 
-#tab_image_browser .gradio-box {
+#tab_image_browser .gradio-box,
+#tab_image_browser .gradio-group {
   padding: 5px !important;
 
 }

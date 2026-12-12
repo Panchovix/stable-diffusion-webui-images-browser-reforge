@@ -30,7 +30,39 @@ function image_browser_preview_close_btn(root) {
     )
 }
 
-onUiLoaded(image_browser_start_it_up)
+function image_browser_get_tab_nav(root) {
+    const scope = root || gradioApp()
+    if (!scope) return null
+    return (
+        scope.querySelector(":scope > .tab-wrapper > [role='tablist']") ||
+        scope.querySelector(":scope > .tab-nav") ||
+        scope.querySelector(".tab-wrapper > [role='tablist']") ||
+        scope.querySelector(".tab-nav")
+    )
+}
+
+function image_browser_is_tab_selected(btn) {
+    return !!btn && (btn.classList.contains("selected") || btn.getAttribute("aria-selected") === "true")
+}
+
+function image_browser_is_panel_visible(el) {
+    if (!el) return false
+    if (el.style.display === "block") return true
+    if (el.style.display === "none") return false
+    const panel = el.closest('[role="tabpanel"], .tabitem')
+    if (panel) {
+        if (panel.style.display === "none" || panel.hasAttribute("hidden")) return false
+        if (getComputedStyle(panel).display === "none") return false
+    }
+    return getComputedStyle(el).display !== "none"
+}
+
+onUiLoaded(() => {
+    image_browser_start_it_up()
+    if (typeof onElementMounted === "function") {
+        onElementMounted("#image_browser_tabs_container", () => image_browser_start_it_up())
+    }
+})
 
 async function image_browser_wait_for_webui() { 
     if (image_browser_debug) console.log("image_browser_wait_for_webui:start")
@@ -78,6 +110,12 @@ async function image_browser_wait_for_webui() {
 async function image_browser_start_it_up() {
     if (image_browser_debug) console.log("image_browser_start_it_up:start")
     container = gradioApp().getElementById("image_browser_tabs_container")
+    if (!container) {
+        if (image_browser_debug) console.log("image_browser_start_it_up:deferred (container not mounted)")
+        return
+    }
+    if (container.dataset.ibStarted === "1") return
+    container.dataset.ibStarted = "1"
     let controls = container.querySelectorAll('[id*="_control_"]')
     controls.forEach(function(control) {
         control.style.pointerEvents = "none"
@@ -244,8 +282,8 @@ async function image_browser_gototab(tabname) {
     if (image_browser_debug) console.log("image_browser_gototab:start")
     await image_browser_lock("image_browser_gototab")
 
-    tabNav = gradioApp().querySelector(".tab-nav")
-    const tabNavChildren = tabNav.children
+    tabNav = image_browser_get_tab_nav(gradioApp().getElementById("tabs") || gradioApp())
+    const tabNavChildren = tabNav ? tabNav.children : []
     let tabNavButtonNum
     if (typeof tabname === "number") {
         let buttonCnt = 0
@@ -275,7 +313,7 @@ async function image_browser_gototab(tabname) {
     const timeout = 60000
     
     await image_browser_delay(100)
-    while (!tabNavButton.classList.contains("selected")) {
+    while (!image_browser_is_tab_selected(tabNavButton)) {
         tabNavButton = tabNavChildren[tabNavButtonNum]
         if (Date.now() - startTime > timeout) {
             throw new Error("image_browser_gototab: 60 seconds have passed")
@@ -376,16 +414,17 @@ async function image_browser_controlnet_send(toTabNum, tab_base_tag, image_index
     } else {
         const tabs = gradioApp().getElementById(current_tab + "_controlnet_tabs")
         const tab_num = (parseInt(controlnetNum) + 1).toString()
-        tab_button = tabs.querySelector(".tab-nav > button:nth-child(" + tab_num + ")")
-        tab_button.click()
+        const cnTabSel = ":scope > .tab-wrapper > [role='tablist'] > button:nth-child(" + tab_num + "), :scope > .tab-nav > button:nth-child(" + tab_num + "), .tab-wrapper > [role='tablist'] > button:nth-child(" + tab_num + "), .tab-nav > button:nth-child(" + tab_num + ")"
+        tab_button = tabs.querySelector(cnTabSel)
+        tab_button?.click()
         // Wait for click-action to complete
         const startTime = Date.now()
         // 60 seconds in milliseconds
         const timeout = 60000
     
         await image_browser_delay(100)
-        while (!tab_button.classList.contains("selected")) {
-            tab_button = tabs.querySelector(".tab-nav > button:nth-child(" + tab_num + ")")
+        while (!image_browser_is_tab_selected(tab_button)) {
+            tab_button = tabs.querySelector(cnTabSel)
             if (Date.now() - startTime > timeout) {
                 throw new Error("image_browser_controlnet_send/tabs: 60 seconds have passed")
             }
@@ -441,20 +480,22 @@ function image_browser_controlnet_send_img2img(tab_base_tag, image_index, contro
 }
 
 function image_browser_class_add(tab_base_tag) {
+    if (!tab_base_tag) return
     const browser_el = gradioApp().getElementById(tab_base_tag + '_image_browser')
     if (!browser_el || browser_el.dataset.ibClassesAdded) return
     browser_el.classList.add("image_browser_container")
-    gradioApp().getElementById(tab_base_tag + '_image_browser_set_index').classList.add("image_browser_set_index")
-    gradioApp().getElementById(tab_base_tag + '_image_browser_del_img_btn').classList.add("image_browser_del_img_btn")
-    gradioApp().getElementById(tab_base_tag + '_image_browser_gallery').classList.add("image_browser_gallery")
+    gradioApp().getElementById(tab_base_tag + '_image_browser_set_index')?.classList.add("image_browser_set_index")
+    gradioApp().getElementById(tab_base_tag + '_image_browser_del_img_btn')?.classList.add("image_browser_del_img_btn")
+    gradioApp().getElementById(tab_base_tag + '_image_browser_gallery')?.classList.add("image_browser_gallery")
     browser_el.dataset.ibClassesAdded = "1"
 }
 
 function btnClickHandler(tab_base_tag, btn) {
     if (image_browser_debug) console.log("btnClickHandler:start")
+    image_browser_class_add(tab_base_tag)
     const tabs_box = gradioApp().getElementById("image_browser_tabs_container")
-    if (!tabs_box.classList.contains(tab_base_tag)) {
-        gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page").click()
+    if (tabs_box && tab_base_tag && !tabs_box.classList.contains(tab_base_tag)) {
+        gradioApp().getElementById(tab_base_tag + "_image_browser_renew_page")?.click()
         tabs_box.classList.add(tab_base_tag)
     }
     image_browser_schedule_dom_sync()
@@ -464,28 +505,30 @@ function btnClickHandler(tab_base_tag, btn) {
 function image_browser_init() {
     if (image_browser_debug) console.log("image_browser_init:start")
     const tab_base_tags = gradioApp().getElementById("image_browser_tab_base_tags_list")
-    if (tab_base_tags) {
-        const image_browser_tab_base_tags_list = tab_base_tags.querySelector("textarea").value.split(",")
+    const tabs_container = gradioApp().getElementById("image_browser_tabs_container")
+    if (tab_base_tags && tabs_container) {
+        const image_browser_tab_base_tags_list = (tab_base_tags.querySelector("textarea")?.value || "").split(",").filter(Boolean)
         image_browser_tab_base_tags_list.forEach(function(tab_base_tag) {
             image_browser_class_add(tab_base_tag)
         })
         
-        const tab_btns = gradioApp().getElementById("image_browser_tabs_container").querySelector("div").querySelectorAll("button")
+        const tab_btns = tabs_container.querySelectorAll(':scope > .tab-wrapper > [role="tablist"] > button, :scope > .tab-nav > button') || []
         tab_btns.forEach(function(btn, i) {
             const tab_base_tag = image_browser_tab_base_tags_list[i]
+            if (!tab_base_tag) return
             btn.setAttribute("tab_base_tag", tab_base_tag)
             btn.removeEventListener('click', () => btnClickHandler(tab_base_tag, btn))
             btn.addEventListener('click', () => btnClickHandler(tab_base_tag, btn))
         })
         //preload
-        if (gradioApp().getElementById("image_browser_preload").querySelector("input").checked) {
+        if (gradioApp().getElementById("image_browser_preload")?.querySelector("input")?.checked && tab_btns.length > 0) {
             setTimeout(function(){tab_btns[0].click()}, 100)
-       }
+        }
     }
     image_browser_keydown()
 
-    const image_browser_swipe = gradioApp().getElementById("image_browser_swipe").getElementsByTagName("input")[0]
-    if (image_browser_swipe.checked) {
+    const image_browser_swipe = gradioApp().getElementById("image_browser_swipe")?.getElementsByTagName("input")[0]
+    if (image_browser_swipe && image_browser_swipe.checked) {
         image_browser_touch()
     }
     if (image_browser_debug) console.log("image_browser_init:end")
@@ -632,6 +675,7 @@ function image_browser_schedule_dom_sync() {
         if (!image_browser_active()) return
         const current_tab = image_browser_current_tab()
         if (current_tab) {
+            image_browser_class_add(current_tab)
             image_browser_sync_tab_dom(current_tab)
         }
         const dbg_el = gradioApp().getElementById("image_browser_debug_level_option")
@@ -664,6 +708,7 @@ async function image_browser_activate_controls() {
     if (image_browser_debug) console.log("image_browser_activate_controls:start")
     await image_browser_delay(500)
     container = gradioApp().getElementById("image_browser_tabs_container")
+    if (!container) return
     let controls = container.querySelectorAll('[id*="_control_"]')
     controls.forEach(function(control) {
         control.style.pointerEvents = "auto"
@@ -698,11 +743,13 @@ function image_browser_renew_page(tab_base_tag) {
 
 function image_browser_current_tab() {
     if (image_browser_debug) console.log("image_browser_current_tab:start")
-    const tabs = gradioApp().getElementById("image_browser_tabs_container").querySelectorAll('[id$="_image_browser_container"]')
+    const containerEl = gradioApp().getElementById("image_browser_tabs_container")
     const tab_base_tags = gradioApp().getElementById("image_browser_tab_base_tags_list")
+    if (!containerEl || !tab_base_tags) return null
+    const tabs = containerEl.querySelectorAll('[id$="_image_browser_container"]')
     const image_browser_tab_base_tags_list = tab_base_tags.querySelector("textarea").value.split(",").sort((a, b) => b.length - a.length)
     for (const element of tabs) {
-      if (element.style.display === "block") {
+      if (image_browser_is_panel_visible(element)) {
         const id = element.id
         const tab_base_tag = image_browser_tab_base_tags_list.find(element => id.startsWith(element)) || null
         if (image_browser_debug) console.log("image_browser_current_tab:end")
@@ -714,10 +761,10 @@ function image_browser_current_tab() {
 
 function image_browser_webui_current_tab() {
     if (image_browser_debug) console.log("image_browser_webui_current_tab:start")
-    const tabs = gradioApp().querySelectorAll("#tabs > [id^='tab_']")
+    const tabs = gradioApp().querySelectorAll("#tabs > [id^='tab_'], #tabs [role='tabpanel'][id^='tab_']")
     let id
     for (const element of tabs) {
-      if (element.style.display === "block") {
+      if (image_browser_is_panel_visible(element)) {
         id = element.id
         break
       }
