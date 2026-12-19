@@ -2337,7 +2337,7 @@ def create_tab(tab: ImageBrowserTab, current_gr_tab: gr.Tab):
 
 
 def run_pnginfo(image, image_path, image_file_name):
-    if image is None or os.path.splitext(image_file_name)[1] not in image_ext_list:
+    if image is None or os.path.splitext(image_file_name)[1].lower() not in image_ext_list:
         return "", "", "", "", ""
     try:
         geninfo, items = images.read_info_from_image(image)
